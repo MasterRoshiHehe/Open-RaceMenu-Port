@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.2.1: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.2.2: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
 -- Open it on foot with L1 + D-pad up (or F12). The sliders are vi_body.asi's (the CBBE body mod);
 -- racemenu.asi in plugins carries the commands to it. This script draws the menu and moves the camera.
@@ -68,6 +68,20 @@ end
 
 local function clamp(v: number, lo: number, hi: number): number
 	return math.max(lo, math.min(hi, v))
+end
+
+-- The text without its last character. VISE's Luau has no utf8 library, so the bytes are looked at here:
+-- 0x80 to 0xBF continue a character.
+local function shorter(s: string): string
+	local n = #s
+	while n > 1 do
+		local b = string.byte(s, n)
+		if b < 0x80 or b > 0xBF then
+			break
+		end
+		n -= 1
+	end
+	return string.sub(s, 1, n - 1)
 end
 
 -- What vi_body says ---------------------------------------------------------
@@ -167,7 +181,10 @@ local ui = {
 	block_until = 0.0,
 	pad = true, -- the last button came from a controller
 	shot = nil :: string?, -- chosen with R3, until the category changes
-	light = 2,
+	light = 1,
+	drawn = false, -- the open menu has been on the screen
+	undrawn = 0.0, -- seconds since it was last drawn
+	draw_error = "", -- why the last drawing failed
 	w = 1920.0,
 	h = 1080.0,
 }
@@ -558,8 +575,10 @@ local function run_scene(dt: number)
 		call("CAMERA::SET_CAM_ACTIVE", "i32,b->", cam, true)
 		call("CAMERA::RENDER_SCRIPT_CAMS", "b,b,i32,b,b,i32->", true, true, 350, true, false, 0)
 	else
-		call("CAMERA::SET_CAM_COORD", "i32,v3,b->", scene.cam, cx, cy, cz, true)
-		call("CAMERA::SET_CAM_ROT", "i32,v3,i32,b->", scene.cam, -n.tilt, 0, yaw, 2, true)
+		-- The last argument marks the camera as changed by force (bits 4 and 8 of its flags). VISE's own free
+		-- camera leaves it off; set on every frame it may well count as a cut, and the picture never settles.
+		call("CAMERA::SET_CAM_COORD", "i32,v3,b->", scene.cam, cx, cy, cz, false)
+		call("CAMERA::SET_CAM_ROT", "i32,v3,i32,b->", scene.cam, -n.tilt, 0, yaw, 2, false)
 		call("CAMERA::SET_CAM_FOV", "i32,f32->", scene.cam, n.fov)
 	end
 
@@ -613,16 +632,28 @@ local function on_open()
 	ui.tab = tonumber(kv.tab or "") or 0
 	ui.focus, ui.scroll, ui.shot, ui.check, ui.want_list = "", 0, nil, 0, ""
 	fresh_buttons()
-	start_scene()
+	-- The camera waits for the first picture of the menu (see tick).
+	ui.drawn, ui.undrawn, ui.draw_error = false, 0, ""
 	log("open for " .. (kv.lead or "?"))
 end
 
 local function on_close()
+	if not ui.open then
+		return
+	end
 	ui.open = false
 	ui.dialog, ui.pick, ui.keys = nil, nil, nil
 	ui.block_until = vise.time.clock() + 0.5
 	stop_scene(false)
 	log("closed")
+end
+
+-- Something failed: everything goes back to the game, and the log says why.
+local function give_up(why: string, told: string)
+	log("closed because of an error: " .. string.sub(why, 1, 200))
+	pcall(send, "close\tsave")
+	on_close()
+	say(told)
 end
 
 -- Texts longer than one event come in parts.
@@ -977,7 +1008,7 @@ local function keys_page(k: Keys, dt: number)
 		end
 	end
 	local function rub()
-		k.text = string.sub(k.text, 1, -2)
+		k.text = if #k.text > 0 then shorter(k.text) else ""
 		k.shift = k.text == ""
 	end
 	local function done()
@@ -1051,14 +1082,14 @@ end
 local said_hello = false
 local combo_was = false
 
-vise.on_tick(function(dt: number)
+local function tick(dt: number)
 	if not vise.native.available() then
 		return
 	end
 	local now = vise.time.clock()
 	if not said_hello then
 		said_hello = true
-		ui.light = clamp(tonumber(vise.storage.get("racemenu.light")) or 2, 1, #LIGHTS)
+		ui.light = clamp(tonumber(vise.storage.get("racemenu.light")) or 1, 1, #LIGHTS)
 		send("hello")
 	end
 	if scene.old_cam ~= nil and now > scene.old_until then
@@ -1105,6 +1136,19 @@ vise.on_tick(function(dt: number)
 		ui.ping = 0
 		send("ping")
 	end
+	-- No menu on the screen: no camera either.
+	ui.undrawn += math.min(dt, 0.1)
+	if ui.draw_error ~= "" or ui.undrawn > 2 then
+		give_up(if ui.draw_error ~= "" then ui.draw_error else "the menu was not drawn for 2 seconds",
+			"RaceMenu could not be drawn. vise.log says why.")
+		return
+	end
+	if not ui.drawn then
+		return
+	end
+	if not scene.on then
+		start_scene()
+	end
 	ui.check += dt
 	if ui.check >= 0.5 then
 		ui.check = 0
@@ -1144,6 +1188,21 @@ vise.on_tick(function(dt: number)
 		send("focus\t" .. id)
 	end
 	run_scene(dt)
+end
+
+-- VISE stops a tick or a drawing that fails until the script is loaded again. That would leave the character
+-- frozen in front of the menu's camera, so errors are caught here.
+vise.on_tick(function(dt: number)
+	local ok, err = pcall(tick, dt)
+	if ok then
+		return
+	end
+	if ui.open then
+		give_up(tostring(err), "RaceMenu ran into an error and closed. vise.log says why.")
+	elseif ui.draw_error ~= tostring(err) then
+		ui.draw_error = tostring(err) -- say it once
+		log("error: " .. string.sub(ui.draw_error, 1, 200))
+	end
 end)
 
 vise.on_unload(function(reason: string)
@@ -1198,10 +1257,8 @@ local function fit(s: string, px: number, room: number, weight: number?): string
 	end
 	local out = s
 	if wide(s, px, weight) > room then
-		local n = utf8.len(s) or #s
-		while n > 1 and wide(out .. "...", px, weight) > room do
-			n -= 1
-			out = string.sub(s, 1, (utf8.offset(s, n + 1) or n + 1) - 1)
+		while #out > 1 and wide(out .. "...", px, weight) > room do
+			out = shorter(out)
 		end
 		out = string.gsub(out, "%s+$", "") .. "..."
 	end
@@ -1612,6 +1669,37 @@ local function draw_names()
 	line(94, "Face", kv.face or "", kv.face_changed == "1")
 end
 
+local function draw_menu()
+	fade(0, 0, PX + PW + 20, 1080, DARK, 0.93, 0.86)
+	fade(PX + PW + 20, 0, 160, 1080, DARK, 0.86, 0)
+	if ui.pick then
+		draw_pick(ui.pick)
+	else
+		draw_list()
+	end
+	draw_names()
+	if ui.keys then
+		draw_keys(ui.keys)
+	elseif ui.dialog then
+		draw_dialog(ui.dialog)
+	end
+end
+
+local function draw_toast(left: number)
+	local a = clamp(left * 2, 0, 1)
+	local full = ui.w / U
+	local cx = if ui.open then (PX + PW + full) / 2 else full / 2
+	local lines = wrap(ui.toast, 21, 620)
+	local w = 0
+	for _, line in ipairs(lines) do
+		w = math.max(w, wide(line, 21))
+	end
+	rect(cx - w / 2 - 24, 150, w + 48, 22 + #lines * 28, DARK, 0.88 * a, 3)
+	for i, line in ipairs(lines) do
+		text(cx, 134 + i * 28, line, 21, WHITE, a, 0, 1)
+	end
+end
+
 vise.ui.on_hud(function()
 	local sw, sh = vise.ui.viewport_size()
 	if sw <= 0 or sh <= 0 then
@@ -1619,34 +1707,16 @@ vise.ui.on_hud(function()
 	end
 	ui.w, ui.h = sw, sh
 	U = sh / 1080
-	local left = ui.toast_until - vise.time.clock()
-	if ui.open then
-		fade(0, 0, PX + PW + 20, 1080, DARK, 0.93, 0.86)
-		fade(PX + PW + 20, 0, 160, 1080, DARK, 0.86, 0)
-		if ui.pick then
-			draw_pick(ui.pick)
+	if ui.open and ui.draw_error == "" then
+		local ok, err = pcall(draw_menu)
+		if ok then
+			ui.drawn, ui.undrawn = true, 0
 		else
-			draw_list()
-		end
-		draw_names()
-		if ui.keys then
-			draw_keys(ui.keys)
-		elseif ui.dialog then
-			draw_dialog(ui.dialog)
+			ui.draw_error = tostring(err) -- the next tick closes the menu
 		end
 	end
-	if left > 0 then
-		local a = clamp(left * 2, 0, 1)
-		local full = sw / U
-		local cx = if ui.open then (PX + PW + full) / 2 else full / 2
-		local lines = wrap(ui.toast, 21, 620)
-		local w = 0
-		for _, line in ipairs(lines) do
-			w = math.max(w, wide(line, 21))
-		end
-		rect(cx - w / 2 - 24, 150, w + 48, 22 + #lines * 28, DARK, 0.88 * a, 3)
-		for i, line in ipairs(lines) do
-			text(cx, 134 + i * 28, line, 21, WHITE, a, 0, 1)
-		end
+	local left = ui.toast_until - vise.time.clock()
+	if left > 0 and not pcall(draw_toast, left) then
+		ui.toast_until = 0
 	end
 end)
