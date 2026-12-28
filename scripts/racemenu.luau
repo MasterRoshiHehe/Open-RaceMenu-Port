@@ -1,5 +1,6 @@
 --!strict
--- RaceMenu for Leonida 0.7.2: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.8.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason, and an outfit
+-- menu in place of the game's wardrobe (outfit_menu.luau opens it there).
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
 -- work in it at any time, whatever the game itself is played with. The sliders are vi_body.asi's (the CBBE body mod);
@@ -101,7 +102,7 @@ type Row = {
 	heading: string,
 	name: string,
 	value: string,
-	kind: string, -- n number, o list, s step only, t switch, a button
+	kind: string, -- n number, o list, s step only, t switch, a button, f a saved outfit
 	flags: string,
 	at: number,
 	min: number,
@@ -120,6 +121,14 @@ local tabs: { string } = {}
 local look: { [string]: { number } } = {}
 
 local ROW_H, HEAD_H = 41, 52
+
+-- The outfit menu is these pages too: vi_body says which menu is up. It lies over the game's own wardrobe page.
+local Outfit = {
+	on = false,
+	camera = false, -- the player turned the view, so it is ours; before that the wardrobe's own camera stays
+	l1 = 2, -- L1 is 0 up, 1 down, 2 down and used for something
+	mask_of = "", -- the outfit whose mask is asked for
+}
 
 local function has(r: Row, flag: string): boolean
 	return string.find(r.flags, flag, 1, true) ~= nil
@@ -159,6 +168,9 @@ local OWN_ROWS = { -- in the order they are put in, each above the last
 -- The menu's own rows, which vi_body does not know: under the clothes in Body, and where a search asks for them.
 local function add_own_row(own: any, to: { Row }, now: { [string]: string })
 	local at, tab = 0, 0
+	if now.mode == "outfit" then
+		return
+	end
 	if (now.find or "") ~= "" then
 		for w in string.gmatch(string.lower(now.find), "%S+") do
 			if not string.find(own.words, w, 1, true) then
@@ -215,7 +227,7 @@ end
 
 -- The page's favourites above everything else.
 function Fav.first(all: { Row }, now: { [string]: string }): { Row }
-	local place = (now.tab or "") .. "/" .. (now.find or "")
+	local place = (now.mode or "") .. "/" .. (now.tab or "") .. "/" .. (now.find or "")
 	if place ~= Fav.place then
 		Fav.place, Fav.top = place, {}
 		for _, name in ipairs(Fav.list("rows")) do
@@ -256,6 +268,8 @@ local function read_state(text: string)
 	for _, own in ipairs(OWN_ROWS) do
 		add_own_row(own, new_rows, new_kv)
 	end
+	Outfit.on = new_kv.mode == "outfit"
+	ROW_H = if Outfit.on then 50 else 41
 	kv, rows = new_kv, Fav.first(new_rows, new_kv)
 	tabs = if kv.tabs then string.split(kv.tabs, "|") else tabs
 	items = {}
@@ -535,6 +549,33 @@ local function is_down(name: string, b: Bind, letters: boolean): (boolean, boole
 end
 
 local hits: { [string]: boolean } = {} -- pressed in this tick
+
+-- L1 and R1 go through the outfit menu's tabs, as in the wardrobe. L1 is also held for other things, so it counts when it
+-- is let go and nothing else was done.
+function Outfit.shoulders()
+	if not Outfit.on or ui.pick or ui.keys or ui.dialog then
+		Outfit.l1 = 2
+		return
+	end
+	if hits.redo and ui.pad then
+		hits.redo, hits.next = false, true
+	end
+	if pad_down("LB") then
+		Outfit.l1 = if Outfit.l1 == 0 then 1 else Outfit.l1
+		for name, hit in pairs(hits) do
+			if hit and name ~= "capitals" then
+				Outfit.l1 = 2
+			end
+		end
+		if math.abs(pad_axis("RX")) > 0.3 or math.abs(pad_axis("RY")) > 0.3 then
+			Outfit.l1 = 2
+		end
+	else
+		hits.prev = hits.prev or Outfit.l1 == 1
+		Outfit.l1 = 0
+	end
+end
+
 local function read_buttons(dt: number)
 	local letters = ui.keys == nil
 	for name, b in pairs(BINDS) do
@@ -560,6 +601,7 @@ local function read_buttons(dt: number)
 		mouse.asked = nil
 		hits[asked] = true
 	end
+	Outfit.shoulders()
 	if pad_down("LB") and ui.keys == nil then
 		if hits.reset then
 			hits.reset, hits.bare = false, true
@@ -617,6 +659,7 @@ local scene = {
 	heading = 0.0,
 	other = nil :: number?, -- the way somebody else stands whom the camera looks at
 	no_cam = false,
+	held = false, -- the character is kept in place and the game's display hidden
 }
 
 local function stop_scene(at_once: boolean)
@@ -624,10 +667,10 @@ local function stop_scene(at_once: boolean)
 		return
 	end
 	scene.on = false
-	if scene.ped ~= nil and vise.native.handle_valid(scene.ped) then
+	if scene.held and scene.ped ~= nil and vise.native.handle_valid(scene.ped) then
 		call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", scene.ped, false)
 	end
-	if SETTINGS.hide_hud then
+	if scene.held and SETTINGS.hide_hud then
 		call("0xE51744387071BD00", "b->", true)
 	end
 	if scene.cam ~= nil then
@@ -664,8 +707,11 @@ local function start_scene()
 	scene.no_cam = false
 	scene.yaw, scene.zoom, scene.lift, scene.turned, scene.shown = 0.35, 1, 0, false, ""
 	scene.other = nil
-	call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", ped, true)
-	if SETTINGS.hide_hud then
+	scene.held = not Outfit.on -- the wardrobe does both itself
+	if scene.held then
+		call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", ped, true)
+	end
+	if scene.held and SETTINGS.hide_hud then
 		call("0xE51744387071BD00", "b->", false)
 	end
 	local ok_h, h = call("ENTITY::GET_ENTITY_HEADING", "h->f32", ped)
@@ -720,7 +766,20 @@ local function shot_for(r: Row?): (string, boolean)
 		end
 		return false
 	end
-	if tab == "Head" or tab == "Face" or tab == "Hair" or tab == "Piercings" then
+	if Outfit.on then
+		if tab == "Tops" then
+			return "upper", false
+		elseif tab == "Bottoms" then
+			return "legs", false
+		elseif tab == "Footwear" or is("sock", "anklet") then
+			return "feet", false
+		elseif is("mask", "hat", "cap", "beanie", "glasses", "earring", "head", "hair", "neck") then
+			return "face", false
+		elseif is("glove", "ring", "watch", "bracelet", "nail") then
+			return "hands", false
+		end
+		return "body", false
+	elseif tab == "Head" or tab == "Face" or tab == "Hair" or tab == "Piercings" then
 		return "face", false
 	elseif tab == "Eyes" then
 		return "eyes", false
@@ -942,10 +1001,11 @@ local function on_open()
 	mouse.turning, mouse.asked, mouse.real, mouse.asked_real = false, nil, false, false
 	pad.on, pad.buttons, pad.new, pad.axes = false, 0, 0, {}
 	ui.move = 1
+	Outfit.camera, Outfit.mask_of = false, ""
 	fresh_buttons()
 	-- The camera waits for the first picture of the menu (see tick).
 	ui.drawn, ui.undrawn, ui.draw_error = false, 0, ""
-	log("open for " .. (kv.lead or "?"))
+	log((if Outfit.on then "outfits open for " else "open for ") .. (kv.lead or "?"))
 end
 
 local function on_close()
@@ -1053,6 +1113,11 @@ local function new_picker(id: string, name: string): Picker
 		key = "", marks = {}, pics = {}, have = 0, asked = 0, find = "", show = {}, kinds = {}, kind = {}, only = 0, unfit = {}, quiet = false }
 end
 
+-- Whether pictures can be made of the list. Not of clothes: there are thousands, and each is worn at a touch.
+function Fav.pictured(p: Picker): boolean
+	return p.key ~= "" and not Outfit.on
+end
+
 function Fav.of(p: Picker, i: number): (string, string)
 	return if p.key ~= "" then p.key else p.name, if (p.marks[i] or "") ~= "" then p.marks[i] else p.names[i]
 end
@@ -1100,11 +1165,12 @@ vise.events.on("racemenu.list", function(payload: any)
 	end
 	local id, current, key, kinds = string.match(text, "^([^\t\n]+)\t(%d+)\t?([^\t\n]*)\t?([^\n]*)")
 	local r = chosen()
-	if id == nil or id ~= ui.want_list or r == nil or r.id ~= id then
+	if id == nil or id ~= ui.want_list or r == nil or (r.id ~= id and not (Outfit.on and Outfit.mask_of ~= "")) then
 		return
 	end
 	ui.want_list = ""
-	local p = new_picker(id, r.name)
+	local p = new_picker(id, if Outfit.mask_of ~= "" then "Mask of " .. Outfit.mask_of else r.name)
+	Outfit.mask_of = ""
 	p.key = key or ""
 	p.kinds = if (kinds or "") ~= "" then string.split(kinds :: string, "|") else {}
 	local first, twice = true, {} :: { [string]: number }
@@ -1112,13 +1178,13 @@ vise.events.on("racemenu.list", function(payload: any)
 		if first then
 			first = false
 		else
-			local n, name, kind = string.match(line, "^(%d+)\t([^\t]*)\t?(%d*)$")
+			local n, name, kind, item = string.match(line, "^(%d+)\t([^\t]*)\t?(%d*)\t?(%x*)$")
 			if n then
 				table.insert(p.kind, tonumber(kind or "") or 0)
 				table.insert(p.numbers, tonumber(n) :: number)
 				table.insert(p.names, name or "")
 				-- A body preset is listed with the places it is used in; its picture does not depend on them.
-				local mark = name or ""
+				local mark = if (item or "") ~= "" then item :: string else name or "" -- clothes by what they are
 				if string.find(p.key, "%.PresetCycle$") then
 					mark = string.gsub(mark, " %([^()]*%)$", "")
 				end
@@ -1134,7 +1200,7 @@ vise.events.on("racemenu.list", function(payload: any)
 	if #p.names > 0 then
 		p.on, p.start = p.sel, p.sel
 		search_in(p, "")
-		if p.key ~= "" then
+		if Fav.pictured(p) then
 			p.asked = vise.time.clock() + 0.12
 			pics_send("index\t" .. p.key)
 		end
@@ -1271,7 +1337,63 @@ local function use_as(none: string)
 	ask("Use it as", "On the right is what you have there now.", options, 1)
 end
 
+-- A name for a saved outfit. Without one the game's own is taken, "Outfit" and a number.
+function Outfit.name(title: string, start: string, run: (string) -> ())
+	ask_text(title .. " (empty: Outfit and a number)", start, false, function(text)
+		run(string.match(text, "^%s*(.-)%s*$") or "")
+	end, nothing)
+end
+
+function Outfit.save_new()
+	Outfit.name("Name of the outfit", "", function(name)
+		send("act\txnew\t" .. name)
+	end)
+end
+
+-- What can be done with a saved outfit.
+function Outfit.press(r: Row)
+	local function act(what: string): () -> ()
+		return function()
+			send("act\t" .. r.id .. "\t" .. what)
+		end
+	end
+	local function sure(label: string, about: string, what: string): () -> ()
+		return function()
+			ask(label, about, { { label = "Yes", run = act(what) }, { label = "No", run = nothing } }, 2)
+		end
+	end
+	local options: { Option } = {}
+	local empty, row = has(r, "e"), has(r, "r") -- row: one of the wardrobe's own, Swimwear and the like
+	if not empty then
+		table.insert(options, { label = "Wear it", run = act("wear") })
+	end
+	table.insert(options, { label = "Save what is worn here", run = if empty then act("save")
+		else sure("Save over " .. r.name .. "?", "What was saved there is gone then.", "save") })
+	if not empty then
+		table.insert(options, { label = "Mask of this outfit...", now = if has(r, "m") then "Chosen" else nil, run = function()
+			Outfit.mask_of = r.name
+			ui.want_list = "m" .. string.sub(r.id, 2)
+			send("list\t" .. ui.want_list)
+		end })
+	end
+	if not empty and not row then
+		table.insert(options, { label = if has(r, "t") then "Take it out of the trunk" else "Add to the trunk", run = act("trunk") })
+		table.insert(options, { label = "Rename...", run = function()
+			Outfit.name("New name of " .. r.name, "", function(name)
+				send("act\t" .. r.id .. "\tname:" .. name)
+			end)
+		end })
+		table.insert(options, { label = "Delete...", run = sure("Delete " .. r.name .. "?", "The clothes stay yours.", "delete") })
+	end
+	table.insert(options, { label = "Back", run = nothing })
+	ask(r.name, r.value, options, 1)
+end
+
 local function leave()
+	if Outfit.on then
+		send("close\tsave") -- as in the wardrobe: what is worn stays on
+		return
+	end
 	local body, face = kv.body_changed == "1", kv.face_changed == "1"
 	-- Open, but not one of the lead's bodies: closing alone does not change how they look.
 	local unused = (kv.places or "") == ""
@@ -1346,7 +1468,12 @@ local function press_row(r: Row)
 		pick_move()
 	elseif r.kind == "l" then
 		set_light(ui.light + 1)
+	elseif r.kind == "f" then
+		Outfit.press(r)
+	elseif r.id == "xnew" then
+		Outfit.save_new()
 	elseif r.kind == "o" then
+		Outfit.mask_of = ""
 		ui.want_list = r.id
 		send("list\t" .. r.id)
 	elseif r.kind == "t" or r.kind == "s" then
@@ -1402,7 +1529,7 @@ local function list_page(dt: number)
 		go_tab(ui.tab + 1)
 		return
 	end
-	if r and r.kind ~= "a" and not has(r, "x") then
+	if r and r.kind ~= "a" and r.kind ~= "f" and not has(r, "x") then
 		for _, side in ipairs({ "left", "right" }) do
 			local t = held[side] or 0
 			if pressed(side, if r.kind == "n" then 0.06 else 0.26, dt) then
@@ -1417,7 +1544,9 @@ local function list_page(dt: number)
 			end
 		end
 	end
-	if hits.move then
+	if hits.move and Outfit.on then
+		send("redo")
+	elseif hits.move then
 		pick_move()
 	elseif hits.star and r then
 		Fav.flip("rows", Fav.row(r), r.name)
@@ -1427,7 +1556,7 @@ local function list_page(dt: number)
 		set_move(1)
 	elseif hits.reset and r and r.kind == "l" then
 		set_light(1)
-	elseif hits.reset and r and r.kind ~= "a" then
+	elseif hits.reset and r and r.kind ~= "a" and r.kind ~= "f" then
 		send("reset\t" .. r.id)
 	elseif hits.undo then
 		send("undo")
@@ -1435,6 +1564,8 @@ local function list_page(dt: number)
 		send("redo")
 	elseif hits.find then
 		find()
+	elseif hits.save and Outfit.on then
+		Outfit.save_new()
 	elseif hits.save then
 		go_tab(0)
 	elseif hits.back then
@@ -1676,7 +1807,7 @@ local function pick_page(p: Picker, dt: number)
 	elseif hits.redo and Fav.next_kind(p) ~= p.only then
 		p.only = Fav.next_kind(p)
 		search_in(p, p.find)
-	elseif hits.reset and p.key ~= "" then
+	elseif hits.reset and Fav.pictured(p) then
 		ask_pictures(p)
 	elseif p.rest > 0.3 and n > 0 and not p.quiet then
 		put(p.sel) -- resting on a line shows it on the character
@@ -1862,7 +1993,7 @@ local function mouse_tick()
 			k.done(k.text)
 		end
 		if beside and not covered() and ui.make == nil then
-			mouse.turning = true
+			mouse.turning, Outfit.camera = true, true
 		elseif z and bit(new, 1) then
 			if z.drag or z.fall then
 				dragged = z
@@ -1885,6 +2016,7 @@ local function mouse_tick()
 	if mouse.wheel ~= 0 and not covered() and ui.make == nil then
 		local notches = mouse.wheel / 120
 		if ui.mouse and mouse.x > PX + PW + 32 then
+			Outfit.camera = true
 			scene.zoom = clamp(scene.zoom * math.exp(-notches * 0.12), 0.45, 1.9)
 		else
 			ui.loose = true
@@ -2047,7 +2179,7 @@ local function tick(dt: number)
 	if not ui.drawn then
 		return
 	end
-	if not scene.on then
+	if not scene.on and (Outfit.camera or not Outfit.on) then
 		start_scene()
 	end
 	ui.check += dt
@@ -2078,6 +2210,10 @@ local function tick(dt: number)
 		list_page(dt)
 	end
 	if ui.keys == nil and ui.make == nil then
+		if hits.light or hits.shot or math.abs(pad_axis("RX")) > 0.3 or math.abs(pad_axis("RY")) > 0.3
+			or key_down(0x41) or key_down(0x44) or key_down(0x57) or key_down(0x53) then
+			Outfit.camera = true
+		end
 		if hits.light then
 			set_light(ui.light + 1)
 			say("Light: " .. string.lower(LIGHT_NAMES[ui.light]))
@@ -2135,10 +2271,18 @@ end)
 local g = vise.ui :: any
 local U = 1.0 -- pixels per unit; the menu is laid out on a screen 1080 units high
 type Ink = { number }
-local WHITE: Ink = { 0.95, 0.95, 0.93 }
-local GREY: Ink = { 0.62, 0.62, 0.60 }
-local GOLD: Ink = { 0.93, 0.76, 0.42 }
-local DARK: Ink = { 0.03, 0.03, 0.035 }
+-- The colours of the game's wardrobe.
+local WHITE: Ink = { 0.976, 0.976, 0.976 }
+local GREY: Ink = { 0.66, 0.66, 0.70 }
+local GOLD: Ink = { 1.00, 0.83, 0.39 }
+local DARK: Ink = { 0.067, 0.067, 0.075 } -- what is written on white
+local Ward = {
+	navy = { 0.125, 0.125, 0.173 } :: Ink,
+	tab = { 0.208, 0.208, 0.251 } :: Ink,
+	line = { 0.42, 0.42, 0.47 } :: Ink,
+	text = { 0.88, 0.88, 0.89 } :: Ink,
+	amber = { 0.45, 0.23, 0.00 } :: Ink, -- gold, on white
+}
 
 local function rect(x: number, y: number, w: number, h: number, c: Ink, a: number, round: number?)
 	g.draw_rect(x * U, y * U, w * U, h * U, c[1], c[2], c[3], a, (round or 0) * U)
@@ -2158,6 +2302,35 @@ end
 local function wide(s: string, px: number, weight: number?): number
 	local w = g.measure_text_px(s, px * U, weight or 0)
 	return w / U
+end
+
+-- The chosen line: white, and thinner towards its end.
+function Ward.chosen(x: number, y: number, w: number, h: number)
+	rect(x, y, w * 0.5, h, WHITE, 1)
+	fade(x + w * 0.5, y, w * 0.5, h, WHITE, 1, 0.58)
+	g.draw_rect_outline(x * U, y * U, w * U, h * U, WHITE[1], WHITE[2], WHITE[3], 0.5, 0, 1 * U)
+end
+
+-- A leaning box, for the tabs.
+function Ward.lean(x: number, y: number, w: number, h: number, c: Ink, a: number)
+	local to = math.floor((x + w) * U + 0.5) / U -- on whole pixels, or its three parts show
+	x = math.floor(x * U + 0.5) / U
+	w = to - x
+	local d = math.floor(h * 0.13 * U + 0.5) / U
+	if g.draw_image("racemenu/lean-left.png", x * U, y * U, d * U, h * U, c[1], c[2], c[3], a) == false then
+		rect(x, y, w, h, c, a)
+		return
+	end
+	rect(x + d, y, w - 2 * d, h, c, a)
+	g.draw_image("racemenu/lean-right.png", (x + w - d) * U, y * U, d * U, h * U, c[1], c[2], c[3], a)
+end
+
+-- The wardrobe's mark for what is worn.
+function Ward.diamond(x: number, y: number, dark: boolean)
+	local c = if dark then Ward.amber else GOLD
+	if g.draw_image("racemenu/diamond.png", x * U, y * U, 12 * U, 12 * U, c[1], c[2], c[3], 1) == false then
+		rect(x + 2, y + 2, 8, 8, c, 1, 4)
+	end
 end
 
 local fitted: { [string]: string } = {}
@@ -2265,13 +2438,13 @@ local function button(name: string, x: number, y: number): number
 	return w
 end
 
-local LIST_Y, LIST_END = 284, 926
+local LIST_Y, LIST_END = 284, 926 -- where the list begins and ends; the outfit menu's begins higher
 
 -- The button a hint stands for, by the name it is drawn under.
 local HINTS: { [string]: string } = { A = "accept", B = "back", X = "reset", Y = "undo", RB = "redo", LT = "prev", RT = "next",
 	L3 = "light", R3 = "shot", VIEW = "find", MENU = "save", N = "bare", M = "move", STAR = "star" }
 local function button_zone(name: string, x: number, y: number, w: number, h: number)
-	local bind = HINTS[name]
+	local bind = if y > 200 then HINTS[name] elseif name == "LB" then "prev" elseif name == "RB" then "next" else HINTS[name]
 	if bind then
 		zone(x, y, w, h, function()
 			mouse.asked = bind
@@ -2281,8 +2454,8 @@ end
 
 local function hints(list: { { string } })
 	local sw = ui.w / U
-	rect(0, 1024, sw, 56, DARK, 0.86)
-	rect(0, 1024, sw, 1, WHITE, 0.25)
+	rect(0, 1024, sw, 56, Ward.navy, if Outfit.on then 1 else 0.94)
+	rect(0, 1024, sw, 1, WHITE, 0.2)
 	local x = PX
 	for _, p in ipairs(list) do
 		local from = x
@@ -2309,22 +2482,23 @@ local function slider(r: Row, x: number, y: number, w: number, hot: boolean, a: 
 	local function at(v: number): number
 		return x + w * clamp((v - r.min) / span, 0, 1)
 	end
-	rect(x, y + 17, w, 3, WHITE, 0.22 * a, 1.5)
+	local ink, gold = if hot then DARK else WHITE, if hot then Ward.amber else GOLD
+	rect(x, y + 17, w, 3, ink, 0.25 * a, 1.5)
 	local from, to = at(r.base), at(r.at)
-	rect(math.min(from, to), y + 17, math.abs(to - from), 3, if has(r, "c") then GOLD else WHITE, 0.85 * a, 1.5)
-	rect(from - 1, y + 12, 2, 13, WHITE, 0.45 * a) -- where the game has it
+	rect(math.min(from, to), y + 17, math.abs(to - from), 3, if has(r, "c") then gold else ink, 0.85 * a, 1.5)
+	rect(from - 1, y + 12, 2, 13, ink, 0.45 * a) -- where the game has it
 	if has(r, "c") then
-		rect(at(r.was) - 1, y + 13, 2, 11, GOLD, 0.6 * a) -- where it was
+		rect(at(r.was) - 1, y + 13, 2, 11, gold, 0.6 * a) -- where it was
 	end
 	local k = if hot then 15 else 11
-	rect(to - k / 2, y + 18.5 - k / 2, k, k, if hot then WHITE else GREY, a, k / 2)
+	rect(to - k / 2, y + 18.5 - k / 2, k, k, if hot then DARK else GREY, a, k / 2)
 end
 
 -- The star of a line: gold on a favourite, grey where the pointer or the choice is. A click on it marks the line.
-function Fav.draw(x: number, y: number, on: boolean, near: boolean, click: () -> ())
+function Fav.draw(x: number, y: number, on: boolean, near: boolean, click: () -> (), dark: boolean?)
 	local over = ui.mouse and not covered() and mouse.x >= x - 3 and mouse.x < x + 23 and mouse.y >= y - 5 and mouse.y < y + 25
 	if on or near then
-		local c = if on then GOLD else WHITE
+		local c = if on then (if dark then Ward.amber else GOLD) elseif dark then DARK else WHITE
 		g.draw_image("racemenu/star.png", x * U, y * U, 20 * U, 20 * U, c[1], c[2], c[3], if on then 1 elseif over then 0.8 else 0.3)
 	end
 	zone(x - 3, y - 5, 26, 30, click)
@@ -2344,19 +2518,20 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 	end)
 	local near = ui.mouse and mouse.x >= x and mouse.x < x + w and mouse.y >= math.max(y, clip_top)
 		and mouse.y < math.min(y + ROW_H, clip_end) and not covered()
-	if near and not hot then
-		fade(x, y, w, ROW_H, WHITE, 0.10, 0.03)
-	end
 	if hot then
-		fade(x, y, w, ROW_H, WHITE, 0.24, 0.05)
-		rect(x, y, 3, ROW_H, WHITE, 1)
+		Ward.chosen(x, y, w, ROW_H)
+	else
+		if near then
+			fade(x, y, w, ROW_H, WHITE, 0.10, 0.03)
+		end
+		fade(x, y + ROW_H - 1, w, 1, WHITE, 0.17, 0.02)
 	end
-	local ink = if hot then WHITE else { 0.82, 0.82, 0.80 }
-	local mark = if has(r, "c") then GOLD else ink
-	local tx, ty = x + 30, y + 7
+	local ink, soft = if hot then DARK else Ward.text, if hot then DARK else GREY
+	local mark = if has(r, "c") then (if hot then Ward.amber else GOLD) else ink
+	local tx, ty = x + 30, y + ROW_H / 2 - 13.5
 	if r.kind == "n" then
-		text(tx, ty, fit(r.name, 24, 254), 24, ink, a, if hot then 1 else 0)
-		slider(r, x + 292, y + 1, 196, hot or near, a)
+		text(tx, ty, fit(r.name, 24, 254), 24, ink, a)
+		slider(r, x + 292, y + ROW_H / 2 - 19.5, 196, hot, a)
 		if not has(r, "x") and r.max > r.min then
 			local last = -1.0
 			zone(x + 292, y, 196, ROW_H, take, nil, function(part)
@@ -2367,31 +2542,38 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 			end)
 		end
 		text(x + w - 18, ty + 1, r.value, 22, mark, a, 0, 2)
-	elseif r.kind == "a" then
-		text(tx, ty, fit(r.name, 24, 330), 24, ink, a, if hot then 1 else 0)
-		if r.value ~= "" then
-			text(x + w - 18, ty + 1, fit(r.value, 22, 210), 22, GREY, a, 0, 2)
-		end
 	else
-		text(tx, ty, fit(r.name, 24, 254), 24, ink, a, if hot then 1 else 0)
-		local value = fit(if r.kind == "m" then MOVES[ui.move][1] elseif r.kind == "l" then LIGHT_NAMES[ui.light] else r.value, 22, 250)
-		text(x + w - 38, ty + 1, value, 22, mark, a, 0, 2)
-		if hot or near then
-			local left = x + w - 50 - wide(value, 22)
-			text(x + w - 18, ty - 1, ">", 24, WHITE, 0.8, 0, 2)
-			text(left, ty - 1, "<", 24, WHITE, 0.8, 0, 2)
-			for _, side in ipairs({ { x + w - 38, 38, 1 }, { left - 26, 32, -1 } }) do
-				zone(side[1], y, side[2], ROW_H, function()
-					take()
-					step_row(r, side[3], if key_down(0x10) then 0 else 1)
-				end)
+		-- The name and the value share the line; the shorter one leaves its room to the other.
+		local plain = r.kind == "a" or r.kind == "f"
+		local all = w - 48 - (if plain then 24 else 54)
+		local value = if r.kind == "m" then MOVES[ui.move][1] elseif r.kind == "l" then LIGHT_NAMES[ui.light] else r.value
+		value = fit(value, 22, math.max(if plain then 210 else 250, all - wide(r.name, 24)))
+		local vw = if value == "" then 0 else wide(value, 22)
+		text(tx, ty, fit(r.name, 24, math.max(254, all - vw)), 24, ink, a)
+		if plain then
+			text(x + w - 18, ty + 1, value, 22, soft, a, 0, 2)
+			if has(r, "w") then
+				Ward.diamond(x + w - 36 - vw, y + ROW_H / 2 - 6, hot)
+			end
+		else
+			text(x + w - 38, ty + 1, value, 22, mark, a, 0, 2)
+			if hot or near then
+				local left = x + w - 50 - vw
+				text(x + w - 18, ty - 1, ">", 24, ink, 0.8, 0, 2)
+				text(left, ty - 1, "<", 24, ink, 0.8, 0, 2)
+				for _, side in ipairs({ { x + w - 38, 38, 1 }, { left - 26, 32, -1 } }) do
+					zone(side[1], y, side[2], ROW_H, function()
+						take()
+						step_row(r, side[3], if key_down(0x10) then 0 else 1)
+					end)
+				end
 			end
 		end
 	end
-	Fav.draw(x + 5, y + 10, Fav.has("rows", Fav.row(r)), hot or near, function()
+	Fav.draw(x + 5, y + ROW_H / 2 - 10.5, Fav.has("rows", Fav.row(r)), hot or near, function()
 		take()
 		Fav.flip("rows", Fav.row(r), r.name)
-	end)
+	end, hot)
 end
 
 -- Keeps the chosen line in view; eased.
@@ -2507,7 +2689,53 @@ local function note(): string
 	return ""
 end
 
+-- The wardrobe's title and tabs, over the whole width: its page is still there below.
+function Outfit.head()
+	text(PX, 26, "OUTFITS", 44, WHITE, 1, 2)
+	text(PX + PW - 4, 45, string.upper(kv.lead or ""), 20, GREY, 1, 1, 2)
+	local y, h = 84, 36
+	local x = PX + button("LB", PX, y + 5) + 12
+	button_zone("LB", PX - 6, y - 6, x - PX, h + 12)
+	for i, name in ipairs(tabs) do
+		local on = i - 1 == ui.tab and (kv.find or "") == ""
+		local s = string.upper(name)
+		local w = wide(s, 22, 2) + 34
+		local over = ui.pick == nil and not on and ui.mouse and not covered() and mouse.x >= x and mouse.x < x + w
+			and mouse.y >= y and mouse.y < y + h
+		if on then
+			Ward.lean(x, y, w, h, WHITE, 1)
+		else
+			Ward.lean(x, y, w, h, Ward.line, 0.9)
+			Ward.lean(x + 1.2, y + 1, w - 2.4, h - 2, if over then Ward.line else Ward.tab, 1)
+		end
+		text(x + w / 2, y + 6, s, 22, if on then DARK else WHITE, 1, 2, 1)
+		if ui.pick == nil then
+			zone(x, y - 6, w, h + 12, function()
+				go_tab(i - 1)
+			end)
+		end
+		x += w + 1
+	end
+	local from = x + 11
+	x = from + button("RB", from, y + 5)
+	button_zone("RB", from - 6, y - 6, x - from + 12, h + 12)
+end
+
+-- Below the list: the place in it, and what is going on.
+function Outfit.foot(at: number, of: number)
+	local s = tostring(at)
+	text(PX + 4, 940, s, 24, WHITE, 1)
+	text(PX + 4 + wide(s, 24) + 14, 940, "/   " .. of, 24, GREY, 1)
+	if (kv.busy or "") ~= "" then
+		text(PX + PW - 4, 941, kv.busy .. "...", 21, GOLD, 0.95, 0, 2)
+	end
+end
+
 local function panel_head(title: string)
+	if Outfit.on then
+		Outfit.head()
+		return
+	end
 	text(PX + 22, 64, string.upper(kv.lead or ""), 38, WHITE, 1, 2)
 	text(PX + PW - 22, 78, "RACEMENU", 19, GREY, 1, 1, 2)
 	-- Categories
@@ -2515,23 +2743,22 @@ local function panel_head(title: string)
 	local step = (PW - 88) / math.max(1, n)
 	for i, name in ipairs(tabs) do
 		local on = i - 1 == ui.tab and (kv.find or "") == ""
-		local s = if on then 34 else 24
+		local s = 26
 		local cx = PX + 44 + step * (i - 0.5)
+		local over = ui.pick == nil and not on and ui.mouse and not covered() and math.abs(mouse.x - cx) < step / 2
+			and mouse.y >= 112 and mouse.y < 164
+		Ward.lean(cx - step / 2 - 1, 120, step - 1, 36, if on then WHITE else Ward.tab, if on then 1 elseif over then 1 else 0.8)
+		local ink, shine = if on then DARK else WHITE, if on or over then 1 else 0.62
 		local ok = g.draw_image("racemenu/" .. string.lower(name) .. ".png", (cx - s / 2) * U, (138 - s / 2) * U, s * U, s * U,
-			WHITE[1], WHITE[2], WHITE[3], if on then 1 else 0.42)
+			ink[1], ink[2], ink[3], shine)
 		if ok == false then
-			text(cx, 138 - s / 2, string.sub(name, 1, 2), if on then 24 else 18, WHITE, if on then 1 else 0.42, 2, 1)
-		end
-		if on then
-			rect(cx - 14, 161, 28, 2, WHITE, 1)
+			text(cx, 138 - s / 2, string.sub(name, 1, 2), 20, ink, shine, 2, 1)
 		end
 		if ui.pick == nil then
 			zone(cx - step / 2, 112, step, 52, function()
 				go_tab(i - 1)
 			end)
-			if not on and ui.mouse and not covered() and math.abs(mouse.x - cx) < step / 2
-				and mouse.y >= 112 and mouse.y < 164 then
-				rect(cx - 14, 161, 28, 2, WHITE, 0.5)
+			if over then
 				text(cx, 166, name, 17, GREY, 1, 1, 1)
 			end
 		end
@@ -2540,7 +2767,6 @@ local function panel_head(title: string)
 	button("RT", PX + PW - 44, 125)
 	button_zone("LT", PX, 112, 44, 52)
 	button_zone("RT", PX + PW - 44, 112, 44, 52)
-	rect(PX, 163, PW, 1, WHITE, 0.2)
 	local t = string.upper(title)
 	local tw = wide(t, 28, 1)
 	text(PX + PW / 2, 182, t, 28, WHITE, 1, 1, 1)
@@ -2590,7 +2816,10 @@ local function draw_list()
 	scroll_bar(ui.scroll, items_h, function(to)
 		ui.scroll = to
 	end)
-	local s = note()
+	local s = if Outfit.on then "" else note()
+	if Outfit.on then
+		Outfit.foot(select(2, chosen()), #rows)
+	end
 	if s ~= "" then
 		for i, line in ipairs(wrap(s, 21, PW - 44)) do
 			text(PX + 22, 938 + (i - 1) * 26, line, 21, GOLD, 0.95)
@@ -2610,10 +2839,18 @@ local function draw_list()
 		elseif r.kind == "n" then
 			table.insert(list, { "LR", "Change" })
 			table.insert(list, { "LB", "Fine" })
+		elseif r.kind == "f" then
+			table.insert(list, { "A", "Wear, save, trunk..." })
+		elseif r.kind == "t" and string.sub(r.id, 1, 1) == "w" then
+			table.insert(list, { "A", if r.value == "On" then "Take off" else "Put on" })
 		else
 			table.insert(list, { "A", if r.kind == "a" then "Select" else "Change" })
 		end
-		if r.kind ~= "a" then
+		if Outfit.on then
+			if r.kind == "o" and r.value ~= "Nothing" then
+				table.insert(list, { "X", "Take off" })
+			end
+		elseif r.kind ~= "a" then
 			table.insert(list, { "X", "Reset" })
 		end
 	end
@@ -2621,18 +2858,20 @@ local function draw_list()
 		table.insert(list, { "Y", "Undo" })
 	end
 	if (kv.redo or "") ~= "" then
-		table.insert(list, { "RB", "Redo" })
+		table.insert(list, if Outfit.on and ui.pad then { "LB", "Redo", "Y" } else { "RB", "Redo" })
 	end
 	if (kv.bare or "") ~= "" then
 		table.insert(list, bare_hint())
 	end
-	table.insert(list, move_hint())
+	if not Outfit.on then
+		table.insert(list, move_hint())
+	end
 	if r then
 		local what = if Fav.has("rows", Fav.row(r)) then "Remove favourite" else "Favourite"
 		table.insert(list, if ui.pad then { "LB", what, "A" } else { "STAR", what })
 	end
 	table.insert(list, { "VIEW", "Search" })
-	table.insert(list, { "MENU", "Presets" })
+	table.insert(list, { "MENU", if Outfit.on then "Save outfit" else "Presets" })
 	table.insert(list, { "RS", "Camera" })
 	table.insert(list, { "R3", "View" })
 	table.insert(list, { "L3", "Light: " .. string.lower(LIGHT_NAMES[ui.light]) })
@@ -2677,7 +2916,7 @@ local pick_shown: Picker? = nil
 local function draw_pick(p: Picker)
 	local title = if p.only > 0 then Fav.kind_name(p, p.only) else p.name
 	panel_head(title)
-	find_field(p.find, "Search in this list")
+	find_field(p.find, if Outfit.on then "Search in " .. title else "Search in this list")
 	if vise.time.clock() < p.asked then
 		return -- whether there are pictures is known in a moment
 	end
@@ -2717,7 +2956,7 @@ local function draw_pick(p: Picker)
 				p.sel, p.rest = i, 1
 			end
 		end)
-		local ink = if hot then WHITE else { 0.82, 0.82, 0.80 }
+		local ink = if not hot then Ward.text elseif grid then WHITE else DARK
 		local star = Fav.has(Fav.of(p, i))
 		local function flip()
 			Fav.flip_line(p, i)
@@ -2746,15 +2985,17 @@ local function draw_pick(p: Picker)
 			text(x + CELL / 2, y + 10 + ph, fit(p.names[i], 17, CELL - 10, if hot then 1 else 0), 17, ink, 1, if hot then 1 else 0, 1)
 		else
 			if hot then
-				fade(x, y, w, ROW_H, WHITE, 0.24, 0.05)
-				rect(x, y, 3, ROW_H, WHITE, 1)
-			elseif near then
-				fade(x, y, w, ROW_H, WHITE, 0.10, 0.03)
+				Ward.chosen(x, y, w, ROW_H)
+			else
+				if near then
+					fade(x, y, w, ROW_H, WHITE, 0.10, 0.03)
+				end
+				fade(x, y + ROW_H - 1, w, 1, WHITE, 0.17, 0.02)
 			end
-			text(x + 44, y + 7, fit(p.names[i], 24, PW - 104), 24, ink, 1, if hot then 1 else 0)
-			Fav.draw(x + w - 38, y + 10, star, hot or near, flip)
+			text(x + 44, y + ROW_H / 2 - 13.5, fit(p.names[i], 24, PW - 104), 24, ink, 1)
+			Fav.draw(x + w - 38, y + ROW_H / 2 - 10.5, star, hot or near, flip, hot)
 			if i == p.on then
-				rect(x + 22, y + 17, 8, 8, GOLD, 1, 4)
+				Ward.diamond(x + 19, y + ROW_H / 2 - 6, hot)
 			end
 		end
 	end
@@ -2764,10 +3005,14 @@ local function draw_pick(p: Picker)
 		pick_scroll = to
 	end)
 	local count = string.format("%d / %d", if #p.show > 0 then at else 0, #p.show)
-	text(PX + PW - 22, 938, count, 20, GREY, 1, 0, 2)
+	if Outfit.on then
+		Outfit.foot(if #p.show > 0 then at else 0, #p.show)
+	else
+		text(PX + PW - 22, 938, count, 20, GREY, 1, 0, 2)
+	end
 	if grid and #p.show > 0 then
 		text(PX + 6, 936, fit(p.names[p.sel], 22, PW - 60 - wide(count, 20), 1), 22, WHITE, 1, 1)
-	elseif p.key ~= "" and p.have == 0 then
+	elseif Fav.pictured(p) and p.have == 0 then
 		text(PX + 22, 938, "No pictures of these yet.", 20, GOLD, 0.95)
 	end
 	if covered() then
@@ -2777,7 +3022,7 @@ local function draw_pick(p: Picker)
 		return
 	end
 	local list = { { "A", "Take it" }, { "B", if p.find ~= "" then "Show all" else "Leave it as it was" }, { "VIEW", "Search" } }
-	if p.key ~= "" then
+	if Fav.pictured(p) then
 		table.insert(list, { "X", if p.have == 0 then "Make pictures" else "Pictures" })
 	end
 	table.insert(list, { "LT", if grid then "Page" else "10 lines", "RT" })
@@ -2799,8 +3044,8 @@ local function box(w: number, h: number): (number, number)
 	local sw = ui.w / U
 	local x = clamp((PX + PW + sw) / 2 - w / 2, 0, sw - w)
 	local y = 540 - h / 2
-	rect(x, y, w, h, DARK, 0.94, 3)
-	g.draw_rect_outline(x * U, y * U, w * U, h * U, WHITE[1], WHITE[2], WHITE[3], 0.35, 3 * U, 1 * U)
+	rect(x, y, w, h, Ward.navy, 0.98)
+	g.draw_rect_outline(x * U, y * U, w * U, h * U, WHITE[1], WHITE[2], WHITE[3], 0.35, 0, 1 * U)
 	return x, y
 end
 
@@ -2815,8 +3060,7 @@ local function draw_dialog(d: Dialog)
 	for i, o in ipairs(d.options) do
 		local oy = y + 78 + #lines * 26 + (i - 1) * 44
 		if i == d.sel then
-			fade(x + 30, oy, 230, 40, WHITE, 0.02, 0.24)
-			fade(x + 260, oy, 230, 40, WHITE, 0.24, 0.02)
+			Ward.chosen(x + 30, oy, 460, 40)
 		end
 		zone(x + 30, oy, 460, 42, function()
 			d.sel = i
@@ -2824,12 +3068,10 @@ local function draw_dialog(d: Dialog)
 		end, function()
 			d.sel = i
 		end)
-		local ink, bold = if i == d.sel then WHITE else GREY, if i == d.sel then 1 else 0
+		local ink = if i == d.sel then DARK else Ward.text
+		text(x + 46, oy + 7, o.label, 22, ink, 1)
 		if o.now then
-			text(x + 40, oy + 8, o.label, 22, ink, 1, bold)
-			text(x + 480, oy + 10, fit(o.now, 19, 250), 19, GREY, 1, 0, 2)
-		else
-			text(x + 260, oy + 8, o.label, 22, ink, 1, bold, 1)
+			text(x + 476, oy + 9, fit(o.now, 19, 250), 19, if i == d.sel then DARK else GREY, 1, 0, 2)
 		end
 	end
 	hints({ { "A", "Select" }, { "B", "Back" } })
@@ -2897,18 +3139,30 @@ end
 local function draw_menu()
 	zones = {}
 	clip_top, clip_end = 0, 1080
-	fade(0, 0, PX + PW + 20, 1080, DARK, 0.93, 0.86)
+	LIST_Y, FIND_Y = if Outfit.on then 204 else 284, if Outfit.on then 142 else 226
+	if Outfit.on then
+		-- Nothing of the wardrobe's own page may shine through.
+		rect(0, 0, ui.w / U, 128, Ward.navy, 1)
+		rect(0, 128, PX + PW + 32, 896, Ward.navy, 1)
+		fade(PX + PW + 32, 128, 150, 896, Ward.navy, 1, 0)
+	else
+		fade(0, 0, PX + PW + 20, 1080, Ward.navy, 0.97, 0.9)
+	end
 	if ui.pick and ui.make then
 		draw_make(ui.pick, ui.make) -- nothing else: what lies over the character would be in the picture
 		return
 	end
-	fade(PX + PW + 20, 0, 160, 1080, DARK, 0.86, 0)
+	if not Outfit.on then
+		fade(PX + PW + 20, 0, 160, 1080, Ward.navy, 0.9, 0)
+	end
 	if ui.pick then
 		draw_pick(ui.pick)
 	else
 		draw_list()
 	end
-	draw_names()
+	if not Outfit.on then
+		draw_names()
+	end
 	if ui.keys and not ui.keys.inline then
 		draw_keys(ui.keys)
 	elseif ui.dialog then
@@ -2930,7 +3184,7 @@ local function draw_toast(left: number)
 	for _, line in ipairs(lines) do
 		w = math.max(w, wide(line, 21))
 	end
-	rect(cx - w / 2 - 24, 150, w + 48, 22 + #lines * 28, DARK, 0.88 * a, 3)
+	rect(cx - w / 2 - 24, 150, w + 48, 22 + #lines * 28, Ward.navy, 0.94 * a)
 	for i, line in ipairs(lines) do
 		text(cx, 134 + i * 28, line, 21, WHITE, a, 0, 1)
 	end
