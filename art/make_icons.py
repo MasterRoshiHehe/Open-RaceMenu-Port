@@ -1,4 +1,4 @@
-"""Draws the category icons of the menu (white on clear, 64 px). Our own shapes, nothing taken from Skyrim or SkyUI."""
+"""Draws the category icons of the menu (white on clear, 64 px) and the phone app's icon (128 px). Our own shapes, nothing taken from Skyrim or SkyUI."""
 import math
 import sys
 from pathlib import Path
@@ -150,6 +150,28 @@ def workout(p):
 
 ICONS = [presets, character, body, skin, head, face, eyes, mouth, hair, makeup, piercings, tattoos, workout]
 
+def phone_icon():
+    """The face of the menu on a rounded tile, with a slider under it."""
+    pen = Pen()
+    face(pen)
+    glyph = pen.img.resize((78, 78), Image.LANCZOS)
+    base = Image.new("RGB", (128, 128))
+    d = ImageDraw.Draw(base)
+    for y in range(128):  # bronze into near black
+        t = y / 127
+        d.line((0, y, 128, y), fill=tuple(int(a + (b - a) * t) for a, b in zip((146, 104, 48), (30, 24, 26))))
+    base.paste((245, 243, 236), (25, 12), glyph)
+    bar = Image.new("L", (512, 512), 0)
+    b = ImageDraw.Draw(bar)
+    b.rounded_rectangle((100, 408, 412, 424), 8, fill=170)
+    b.ellipse((250, 388, 306, 444), fill=255)
+    base.paste((237, 194, 107), (0, 0), bar.resize((128, 128), Image.LANCZOS))
+    mask = Image.new("L", (512, 512), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, 511, 511), 72, fill=255)
+    base.putalpha(mask.resize((128, 128), Image.LANCZOS))
+    return base
+
+
 if __name__ == "__main__":
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
@@ -160,3 +182,4 @@ if __name__ == "__main__":
         img = Image.new("RGBA", (OUT, OUT), (255, 255, 255, 0))
         img.putalpha(alpha)
         img.save(out / f"{draw.__name__}.png")
+    phone_icon().save(out / "phone.png")

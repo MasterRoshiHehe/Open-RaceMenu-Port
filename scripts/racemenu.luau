@@ -1,15 +1,12 @@
 --!strict
--- RaceMenu for Leonida 0.2.2: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.3.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
--- Open it on foot with L1 + D-pad up (or F12). The sliders are vi_body.asi's (the CBBE body mod);
+-- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. The sliders are vi_body.asi's (the CBBE body mod);
 -- racemenu.asi in plugins carries the commands to it. This script draws the menu and moves the camera.
 --
 -- Change a setting and save the file: VISE reloads the script at once.
 
 local SETTINGS = {
-	-- Held together with L1 to open the menu (not while R1 is held: that is Agii's menu).
-	-- A B X Y (CROSS CIRCLE SQUARE TRIANGLE), L3 R3, DPAD_UP/DOWN/LEFT/RIGHT, TOUCHPAD. "" switches it off.
-	open_button = "DPAD_UP",
 	-- The keyboard key that opens it, by its Windows number (0x7B = F12). 0 switches it off.
 	open_key = 0x7B,
 	-- Hide the game's own display while the menu is open.
@@ -1077,10 +1074,98 @@ local function keys_page(k: Keys, dt: number)
 	end
 end
 
+-- The app on the phone ---------------------------------------------------------
+
+local gameui = vise.gameui :: any
+local PHONE_BACK = vise.joaat("INPUT_CELLPHONE_CANCEL")
+local app = {
+	id = nil :: number?, -- VISE's number of the tile
+	icon = nil :: string?,
+	wait = 2.0, -- seconds until the next try to add it
+	told = false,
+	since = nil :: number?, -- the tile was pressed: the phone is being put away
+	away = 0.0, -- when the phone was gone, 0 = still out
+	back = false,
+}
+
+-- The first question to vi_body; the menu opens when it answers.
+local function ask_open(from: string)
+	local why = why_not()
+	log(string.format("open pressed (%s): %s", from, why or "asking the body mod"))
+	if why == nil then
+		ui.asked = vise.time.clock()
+		send("open")
+	else
+		say(why)
+	end
+end
+
+local function add_app()
+	if app.icon == nil then
+		local ok, key = pcall(gameui.picture_load, "racemenu/phone.png", "racemenu_phone")
+		if ok and type(key) == "string" then
+			app.icon = key
+		end
+	end
+	local ok, id, why = pcall(gameui.phone.app_add, "racemenu", "RaceMenu", app.icon)
+	if ok and type(id) == "number" then
+		app.id = id
+		log("the RaceMenu app is on the phone")
+	elseif not app.told then
+		app.told = true -- say it once, go on trying
+		log("no app on the phone yet: " .. tostring(if ok then why else id))
+	end
+end
+
+local function phone_tick(dt: number, now: number)
+	if app.id == nil then
+		app.wait -= dt
+		if app.wait <= 0 then
+			app.wait = 10
+			add_app()
+		end
+		return
+	end
+	local ok, taps = pcall(gameui.phone.app_poll, app.id)
+	if ok and type(taps) == "number" and taps > 0 and app.since == nil and ui.asked == 0 then
+		local why = why_not()
+		if why ~= nil then
+			log("phone app pressed: " .. why)
+			say(why)
+			return
+		end
+		log("phone app pressed: putting the phone away")
+		app.since, app.away, app.back = now, 0, false
+	end
+	local since = app.since
+	if since == nil then
+		return
+	end
+	local ok_open, out = pcall(gameui.phone.is_open)
+	if ok_open and out == true then
+		app.away = 0
+		if now - since > 4 then
+			app.since = nil
+			log("the phone did not go away")
+			say("Put the phone away and try again.")
+			return
+		end
+		-- Press, release, press: the phone's own Back.
+		app.back = not app.back
+		if app.back then
+			call("PAD::SET_CONTROL_VALUE_NEXT_FRAME", "i32,u32,f32->b", 0, PHONE_BACK, 1.0)
+		end
+	elseif app.away == 0 then
+		app.away = now
+	elseif now - app.away > 0.6 then -- the hand is down again
+		app.since = nil
+		ask_open("phone")
+	end
+end
+
 -- Every tick ------------------------------------------------------------------
 
 local said_hello = false
-local combo_was = false
 
 local function tick(dt: number)
 	if not vise.native.available() then
@@ -1102,24 +1187,11 @@ local function tick(dt: number)
 				call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
 			end
 		end
-		-- On the board the same buttons are Skate's "go to marker".
-		local l1 = SETTINGS.open_button ~= "" and not skating and vise.input.pad_is_down("LB") and not vise.input.pad_is_down("RB")
-		if l1 then
-			call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, 0x4CF871D0, false) -- D-pad up is the phone too
-		end
-		local combo = l1 and vise.input.pad_is_down(SETTINGS.open_button :: any)
 		local key = SETTINGS.open_key ~= 0 and vise.input.just_pressed(SETTINGS.open_key)
-		if ((combo and not combo_was) or key) and ui.asked == 0 then
-			local why = why_not()
-			log(string.format("open pressed (%s): %s", if key then "key" else "controller", why or "asking the body mod"))
-			if why == nil then
-				ui.asked = now
-				send("open")
-			else
-				say(why)
-			end
+		if key and ui.asked == 0 then
+			ask_open("key")
 		end
-		combo_was = combo
+		phone_tick(dt, now)
 		if ui.asked > 0 and now - ui.asked > 3 then
 			ui.asked = 0
 			say("The body mod does not answer. Are racemenu.asi and vi_body.asi in plugins?")
@@ -1208,6 +1280,12 @@ end)
 vise.on_unload(function(reason: string)
 	if reason == "shutdown" then
 		return
+	end
+	if app.id ~= nil then
+		pcall(gameui.phone.app_remove, app.id)
+	end
+	if app.icon ~= nil then
+		pcall(gameui.picture_release, app.icon)
 	end
 	if ui.open then
 		pcall(send, "close\tsave")
