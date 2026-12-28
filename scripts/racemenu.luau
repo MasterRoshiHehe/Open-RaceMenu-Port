@@ -129,7 +129,7 @@ local Outfit = {
 	camera = false, -- the player turned the view, so it is ours; before that the wardrobe's own camera stays
 	turn = 0, -- L1 or R1 was pressed: the tab before or after this one
 	l1 = 2, -- L1 is 0 up, 1 down, 2 down and used for something
-	mask_of = "", -- the outfit whose mask is asked for
+	asked = "", -- the title of a list that is asked for from the options, not by its own row
 	-- What the player rests on is shown on the character, as in the wardrobe. It is worn only when it is chosen.
 	at = "", -- the row or line that the player is on
 	rest = 0.0, -- for how long
@@ -825,7 +825,7 @@ local function shot_for(r: Row?): (string, boolean)
 		return false
 	end
 	if Outfit.on then
-		if r and (r.kind == "n" or string.sub(r.id, 1, 1) == "h") then
+		if r and (r.kind == "n" or string.find(r.id, "^[hbnu]%x")) then
 			return "chest", false
 		elseif tab == "Tops" then
 			return "upper", false
@@ -1062,7 +1062,7 @@ local function on_open()
 	pad.on, pad.buttons, pad.new, pad.axes = false, 0, 0, {}
 	ui.move = 1
 	set_lead_moves(kv.lead or "")
-	Outfit.camera, Outfit.mask_of = false, ""
+	Outfit.camera, Outfit.asked = false, ""
 	fresh_buttons()
 	-- The camera waits for the first picture of the menu (see tick).
 	ui.drawn, ui.undrawn, ui.draw_error = false, 0, ""
@@ -1305,12 +1305,12 @@ vise.events.on("racemenu.list", function(payload: any)
 	end
 	local id, current, key, kinds = string.match(text, "^([^\t\n]+)\t(%d+)\t?([^\t\n]*)\t?([^\n]*)")
 	local r: Row? = chosen()
-	if id == nil or id ~= ui.want_list or r == nil or (r.id ~= id and not (Outfit.on and Outfit.mask_of ~= "")) then
+	if id == nil or id ~= ui.want_list or r == nil or (r.id ~= id and not (Outfit.on and Outfit.asked ~= "")) then
 		return
 	end
 	ui.want_list = ""
-	local p = new_picker(id, if Outfit.mask_of ~= "" then "Mask of " .. Outfit.mask_of else r.name)
-	Outfit.mask_of = ""
+	local p = new_picker(id, if Outfit.asked ~= "" then Outfit.asked else r.name)
+	Outfit.asked = ""
 	p.key = key or ""
 	p.kinds = if (kinds or "") ~= "" then string.split(kinds :: string, "|") else {}
 	local first, twice = true, {} :: { [string]: number }
@@ -1574,10 +1574,13 @@ function Outfit.options(r: Row?, p: Picker?)
 			Outfit.took()
 		end })
 	end
-	local item = if p and p.groups[p.sel] == nil then string.sub(p.marks[p.sel] or "", 1, 8)
+	local item = if p and string.sub(p.id, 1, 1) == "b" then ""
+		elseif p and p.groups[p.sel] == nil then string.sub(p.marks[p.sel] or "", 1, 8)
 		elseif p == nil and r and r.kind == "t" and string.sub(r.id, 1, 1) == "w" then string.sub(r.id, 2) else ""
 	if p and item ~= "" then
 		title = p.names[p.sel]
+	elseif p == nil and r then
+		title = r.name
 	end
 	local is_clothes = item ~= "" and (p == nil or string.sub(p.id, 1, 1) == "c")
 	for _, row in ipairs(rows) do
@@ -1595,13 +1598,40 @@ function Outfit.options(r: Row?, p: Picker?)
 			ui.tab, ui.scroll = #tabs - 1, 0
 			send("page\tp" .. item)
 		end })
+		if p == nil then
+			table.insert(options, { label = "Breast preset for this top...", run = function()
+				Outfit.asked = "Preset for " .. title
+				ui.want_list = "b" .. item
+				send("list\t" .. ui.want_list)
+			end })
+		end
+	end
+	if p and string.sub(p.id, 1, 1) == "b" and p.numbers[p.sel] ~= 0 and #p.show > 0 then
+		local name, line = p.names[p.sel], "act\t" .. p.id .. "\t" .. p.numbers[p.sel] .. " "
+		title = name
+		local function change(what: string)
+			ui.pick = nil
+			fresh_buttons()
+			send("pick\t" .. p.id .. "\t" .. p.numbers[p.start]) -- it was only looked at
+			send(line .. what)
+		end
+		table.insert(options, { label = "Rename...", run = function()
+			ask_text("New name of " .. name, name, false, function(text)
+				change("name:" .. text)
+			end, nothing)
+		end })
+		table.insert(options, { label = "Delete...", run = function()
+			ask("Delete " .. name .. "?", "Tops that have it stay as they are.", { { label = "Yes", run = function()
+				change("delete")
+			end }, { label = "No", run = nothing } }, 2)
+		end })
 	end
 	if p and item ~= "" then
 		table.insert(options, { label = if Fav.has(Fav.of(p, p.sel)) then "Remove favourite" else "Favourite", run = function()
 			Fav.flip_line(p, p.sel)
 		end })
 	elseif p == nil and r then
-		title, about = r.name, r.value
+		about = r.value
 		if r.kind == "f" and not has(r, "k") and not has(r, "e") then
 			local id = "act\t" .. r.id .. "\t"
 			if not has(r, "r") then
@@ -1615,7 +1645,7 @@ function Outfit.options(r: Row?, p: Picker?)
 				end })
 			end
 			table.insert(options, { label = "Mask of this outfit...", now = if has(r, "m") then "Chosen" else nil, run = function()
-				Outfit.mask_of = r.name
+				Outfit.asked = "Mask of " .. r.name
 				ui.want_list = "m" .. string.sub(r.id, 2)
 				send("list\t" .. ui.want_list)
 			end })
@@ -1746,7 +1776,7 @@ local function press_row(r: Row)
 	elseif r.id == "xnew" then
 		Outfit.save_new()
 	elseif r.kind == "o" then
-		Outfit.mask_of = ""
+		Outfit.asked = ""
 		Outfit.forget()
 		ui.want_list = r.id
 		send("list\t" .. r.id)
@@ -1837,7 +1867,7 @@ local function list_page(dt: number)
 		set_move(1)
 	elseif hits.reset and r and r.kind == "l" then
 		set_light(1)
-	elseif hits.reset and r and r.kind ~= "a" and r.kind ~= "f" and r.kind ~= "p" then
+	elseif hits.reset and r and r.kind ~= "a" and r.kind ~= "f" and r.kind ~= "p" and not (Outfit.on and string.find(r.id, "^b%x")) then
 		send("reset\t" .. r.id)
 		Outfit.took()
 	elseif hits.undo then
@@ -2042,6 +2072,9 @@ end
 
 local function pick_page(p: Picker, dt: number)
 	if Outfit.on and Outfit.turn ~= 0 then
+		if not p.tree and p.on ~= p.start then
+			send("pick\t" .. p.id .. "\t" .. p.numbers[p.start]) -- it was only looked at
+		end
 		ui.pick = nil
 		fresh_buttons()
 		go_tab(ui.tab + Outfit.turn)
@@ -3190,7 +3223,7 @@ local function draw_list()
 			local square = Outfit.extra(r, "X")
 			if square then
 				table.insert(list, { "X", square })
-			elseif r.kind == "o" and r.value ~= "" then
+			elseif r.kind == "o" and r.value ~= "" and not string.find(r.id, "^b%x") then
 				table.insert(list, { "X", "Take off" })
 			end
 		elseif r.kind ~= "a" then
@@ -3401,6 +3434,9 @@ local function draw_pick(p: Picker)
 	end
 	if not Outfit.on then
 		table.insert(list, { "LT", if grid then "Page" else "10 lines", "RT" })
+	end
+	if Outfit.on then
+		table.insert(list, { "MENU", "Options" })
 	end
 	if #p.show > 0 then
 		table.insert(list, { if ui.pad then "Y" else "STAR", if Fav.has(Fav.of(p, p.sel)) then "Remove favourite" else "Favourite" })
