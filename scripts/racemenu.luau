@@ -1816,7 +1816,8 @@ end
 -- The clothes off or on again, from any page: to see a body preset while it is chosen or changed.
 local function bare_button()
 	if hits.bare and (kv.bare or "") ~= "" then
-		send("act\ta19\t")
+		send(if Outfit.on then "act\txundress\t" else "act\ta19\t")
+		Outfit.took()
 	end
 end
 
@@ -3249,6 +3250,9 @@ local function draw_list()
 		table.insert(list, { "Y", "Undo" })
 	end
 	if Outfit.on then
+		if (kv.bare or "") ~= "" then
+			table.insert(list, bare_hint())
+		end
 		table.insert(list, { "MENU", "Options" })
 		table.insert(list, { "VIEW", "Search" })
 		table.insert(list, { "RS", "Camera" })
@@ -3432,6 +3436,9 @@ local function draw_pick(p: Picker)
 			if not group then
 				table.insert(list, { if ui.pad then "Y" else "STAR", if Fav.has(Fav.of(p, p.sel)) then "Remove favourite" else "Favourite" })
 			end
+		end
+		if (kv.bare or "") ~= "" then
+			table.insert(list, bare_hint())
 		end
 		table.insert(list, { "MENU", "Options" })
 		table.insert(list, { "VIEW", "Search" })
