@@ -39,7 +39,7 @@
 #include "her.h"
 #include "pics.h"
 
-#define RM_VERSION "0.7.0"
+#define RM_VERSION "0.8.0"
 #define WIRE_VERSION 1
 #define PART 20000    /* text bytes per event; escaped it stays below VISE's 32768 */
 #define MOST 1000000  /* a text longer than this is a mistake */

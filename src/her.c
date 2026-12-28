@@ -7,6 +7,10 @@
  * game (a dictionary and a clip in it, played over and over). Walking and running is the game's own walk to a place far ahead. To stay
  * in front of the camera she is held in place: frozen; if her legs do not move then, put back on every frame; if they
  * do not move then either, she really walks and is put back after a while. What works is kept for the next time.
+ *
+ * At a wardrobe the game shows a copy of the player (vi_body says which, in the look). The moves are the copy's then.
+ * Nobody knows how the game holds it in its place, so it is frozen for every move and stays so. The game makes a new
+ * one now and then, and gives it moves of its own: what was chosen starts again then. The protection is the player's.
  */
 #define WIN32_LEAN_AND_MEAN
 #include "her.h"
@@ -54,6 +58,9 @@ static struct {
     int step;                       /* of the clip */
     char name[40];
     ent_t ped;                      /* who moves */
+    ent_t copy;                     /* of the player, at a wardrobe; {0, 0} with `shop` until there is one */
+    int shop;
+    char asked[96];                 /* the move that goes on with the next copy */
     float ratio, heading;
     v3 at, last;                    /* where she stood, and where she was a moment ago */
     ULONGLONG since, moved;
@@ -92,6 +99,7 @@ static ent_t player(void)
     return p;
 }
 static int same(ent_t a, ent_t b) { return a.lo == b.lo && a.hi == b.hi; }
+static int is_copy(ent_t p) { return h.shop && same(p, h.copy); }
 static int there(ent_t p)
 {
     call_t k;
@@ -229,11 +237,17 @@ static void clipping(ULONGLONG now)
     } else if (h.step == STARTED) {
         if (in_clip()) {
             h.step = GOES;
+            h.since = now;
             say("%s goes (clip %08X of %08X)", h.name, h.clip, h.dict);
         } else if (t > 1500) {
             h.step = FAILED;
             say("%s: the clip did not start", h.name);
             if (her_says) her_says("This one does not start here. Try another, or a place with more room.");
+        }
+    } else if (h.step == GOES && is_copy(h.ped)) {
+        if (t > 1000) {             /* the wardrobe has moves of its own for it */
+            h.since = now;
+            if (!in_clip()) play_clip();
         }
     } else if (h.step == GOES && apart(where(h.ped), h.at) > 0.4f) put(h.ped, h.at); /* some take a step */
 }
@@ -247,7 +261,7 @@ static void stop_move(int freeze)
     clear_tasks(h.ped);
     if (apart(where(h.ped), h.at) > 0.25f) put(h.ped, h.at);
     turn(h.ped, h.heading);
-    on_off(N_FREEZE, h.ped, freeze);
+    on_off(N_FREEZE, h.ped, freeze || is_copy(h.ped));
     let_go();
 }
 
@@ -260,9 +274,13 @@ void her_move(const char *what)
     float ratio = !strcmp(what, "walk") ? 1 : !strcmp(what, "run") ? 2 : !strcmp(what, "sprint") ? 3 : 0;
     if (!g_host) return;
     if (moves < 3 || !clip) dict = clip = 0;
-    if (!scenario && !clip && ratio == 0) { stop_move(1); return; }
-    p = player();
-    if (!there(p)) return;
+    if (!scenario && !clip && ratio == 0) { h.asked[0] = 0; stop_move(1); return; }
+    if (what != h.asked) snprintf(h.asked, sizeof h.asked, "%s", what);
+    p = h.shop ? h.copy : player();
+    if (!there(p)) {                /* a copy may still come */
+        if (h.shop) say("the wardrobe does not show anyone yet");
+        return;
+    }
     if (h.mode == STILL || !same(p, h.ped)) {
         h.ped = p;
         h.at = where(p);
@@ -279,24 +297,24 @@ void her_move(const char *what)
     h.clip = clip;
     snprintf(h.name, sizeof h.name, "%s", name ? name + 1 : what);
     if (scenario || clip) {
-        on_off(N_FREEZE, p, 0);
+        on_off(N_FREEZE, p, is_copy(p));
         clear_tasks(p);
-        say("%s asked for", h.name);
+        say("%s asked for%s", h.name, is_copy(p) ? ", at the wardrobe" : "");
         if (scenario) { h.mode = DANCE; start_dance(); }
         else start_clip();
         return;
     }
     h.mode = WALK;
     h.ratio = ratio;
-    start_way(h.known ? h.known : FROZEN);
-    say("move %s, way %d", what, h.way);
+    start_way(h.known && !is_copy(p) ? h.known : FROZEN);
+    say("move %s, way %d%s", what, h.way, is_copy(p) ? ", at the wardrobe" : "");
 }
 
 void her_look(const char *t, size_t len)
 {
     char line[96];
     size_t i = 0, n;
-    h.looks = 0;
+    h.looks = h.shop = 0;
     while (i < len) {
         for (n = 0; i + n < len && t[i + n] != '\n'; n++) { }
         if (n < sizeof line) {
@@ -304,6 +322,10 @@ void her_look(const char *t, size_t len)
             char name[16];
             memcpy(line, t + i, n);
             line[n] = 0;
+            {
+                unsigned long long lo, hi;
+                if (sscanf(line, "id\t%llx\t%llx", &lo, &hi) == 2) { h.copy.lo = lo; h.copy.hi = hi; h.shop = 1; }
+            }
             if (sscanf(line, "%15s %f %f %f", name, &p.x, &p.y, &p.z) == 4) {
                 if (!strcmp(name, "body")) { h.body = p; h.looks |= 1; }
                 if (!strcmp(name, "lfoot")) { h.left = p; h.looks |= 2; }
@@ -327,7 +349,7 @@ static void walking(ULONGLONG now)
         if (gone > 25 || (now - h.moved > 1500 && gone > 1)) { put(h.ped, h.at); turn(h.ped, h.heading); walk_on(); h.last = h.at; h.moved = now; }
         return;
     }
-    if (h.known || t < 900) return;
+    if (is_copy(h.ped) || h.known || t < 900) return;
     if ((h.looks & 14) == 6) {
         float s = (h.right.y - h.left.y) * cosf(h.heading) - (h.right.x - h.left.x) * sinf(h.heading);
         if (!h.feet || s < h.least) h.least = s;
@@ -354,6 +376,7 @@ void her_tick(int open)
     if (!g_host) return;
     if (!open) {
         stop_move(0);
+        h.asked[0] = 0;
         if (h.safe.lo || h.safe.hi) {
             if (there(h.safe)) on_off(N_INVINCIBLE, h.safe, 0);
             memset(&h.safe, 0, sizeof h.safe);
@@ -373,14 +396,25 @@ void her_tick(int open)
         h.again = now + 1000;
         on_off(N_INVINCIBLE, p, 1);
     }
+    if (h.shop) {
+        if (h.asked[0] && !same(h.copy, h.ped) && there(h.copy)) { h.mode = STILL; let_go(); her_move(h.asked); return; }
+        p = h.copy;
+    }
     if (h.mode != STILL && !same(p, h.ped)) { h.mode = STILL; let_go(); return; }
     if (h.mode == WALK) walking(now);
     if (h.mode == CLIP) clipping(now);
+    if (h.mode == DANCE && h.told == 2 && is_copy(p) && now - h.since > 1000) { /* as with clips */
+        call_t k;
+        h.since = now;
+        begin(&k); e(&k, p); u(&k, 0);
+        if (h.tries < 20 && go(&k, N_IN_SCENARIO) && !(k.c.returns[0] & 0xFF)) start_dance();
+    }
     if (h.mode == DANCE && !h.told && now - h.since > 2000) {
         call_t k;
         begin(&k); e(&k, p); u(&k, 0);
         if (!go(&k, N_IN_SCENARIO) || k.c.returns[0] & 0xFF) {
-            h.told = 1;
+            h.told = 2;
+            h.since = now;
             say("%s goes (scenario %08X, try %d)", h.name, h.scenario, h.tries);
         } else if (h.tries < 2) {   /* the first time only loads it, at times */
             clear_tasks(p);

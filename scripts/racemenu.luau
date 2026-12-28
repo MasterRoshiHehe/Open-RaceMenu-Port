@@ -210,7 +210,7 @@ local OWN_ROWS = { -- in the order they are put in, each above the last
 -- The menu's own rows, which vi_body does not know: under the clothes in Body, and where a search asks for them.
 local function add_own_row(own: any, to: { Row }, now: { [string]: string })
 	local at, tab = 0, 0
-	if now.mode == "outfit" then
+	if now.mode == "outfit" and own.id ~= MOVE_ROW then
 		return
 	end
 	if (now.find or "") ~= "" then
@@ -1575,6 +1575,26 @@ function Outfit.extra(r: Row?, button: string): (string?, (() -> ())?)
 	return nil, nil
 end
 
+-- Dancing, walking, running: racemenu.asi does it.
+function Outfit.set_move(n: number)
+	if n ~= ui.move then
+		ui.move = n
+		vise.events.emit("racemenu.move", { c = move_words(MOVES[n], kv.lead or "") })
+	end
+end
+
+function Outfit.pick_move()
+	local p = new_picker(MOVE_ROW, "Animation")
+	p.sel, p.on, p.start, p.put = ui.move, ui.move, ui.move, Outfit.set_move
+	for i, m in ipairs(MOVES) do
+		p.numbers[i], p.names[i], p.marks[i] = i, m[1], ""
+	end
+	search_in(p, "")
+	ui.want_list = ""
+	ui.pick = p
+	fresh_buttons()
+end
+
 -- Everything that the wardrobe does not have, on a button of its own: first what goes with the row or line, then the rest.
 function Outfit.options(r: Row?, p: Picker?)
 	local options: { Option } = {}
@@ -1689,6 +1709,7 @@ function Outfit.options(r: Row?, p: Picker?)
 			end
 		end })
 	end
+	table.insert(options, { label = "Animation...", now = MOVES[ui.move][1], run = Outfit.pick_move })
 	switch("Show all clothing", "all", "xall")
 	switch("Hide underwear", "hidden", "xunderwear")
 	table.insert(options, { label = "What is worn, piece by piece", run = function()
@@ -1747,26 +1768,6 @@ local function leave()
 	ask("Done?", about, options, if unused then 2 else 1)
 end
 
--- Dancing, walking, running: racemenu.asi does it.
-local function set_move(n: number)
-	if n ~= ui.move then
-		ui.move = n
-		vise.events.emit("racemenu.move", { c = move_words(MOVES[n], kv.lead or "") })
-	end
-end
-
-local function pick_move()
-	local p = new_picker(MOVE_ROW, "Animation")
-	p.sel, p.on, p.start, p.put = ui.move, ui.move, ui.move, set_move
-	for i, m in ipairs(MOVES) do
-		p.numbers[i], p.names[i], p.marks[i] = i, m[1], ""
-	end
-	search_in(p, "")
-	ui.want_list = ""
-	ui.pick = p
-	fresh_buttons()
-end
-
 local function set_light(n: number)
 	ui.light = (n - 1) % #LIGHTS + 1
 	vise.storage.set("racemenu.light", ui.light)
@@ -1775,7 +1776,7 @@ end
 
 local function press_row(r: Row)
 	if r.kind == "m" then
-		pick_move()
+		Outfit.pick_move()
 	elseif r.kind == "l" then
 		set_light(ui.light + 1)
 	elseif r.kind == "f" then
@@ -1821,7 +1822,7 @@ end
 
 local function step_row(r: Row, dir: number, size: number)
 	if r.kind == "m" then
-		set_move((ui.move - 1 + dir) % #MOVES + 1)
+		Outfit.set_move((ui.move - 1 + dir) % #MOVES + 1)
 		return
 	elseif r.kind == "l" then
 		set_light(ui.light + dir)
@@ -1865,7 +1866,7 @@ local function list_page(dt: number)
 	if hits.move and Outfit.on then
 		send("redo")
 	elseif hits.move then
-		pick_move()
+		Outfit.pick_move()
 	elseif hits.star and r then
 		Fav.flip("rows", Fav.row(r), r.name)
 	elseif hits.accept and r then
@@ -1875,7 +1876,7 @@ local function list_page(dt: number)
 	elseif hits.undo and triangle then
 		triangle()
 	elseif hits.reset and r and r.kind == "m" then
-		set_move(1)
+		Outfit.set_move(1)
 	elseif hits.reset and r and r.kind == "l" then
 		set_light(1)
 	elseif hits.reset and r and r.kind ~= "a" and r.kind ~= "f" and r.kind ~= "p" and not (Outfit.on and string.find(r.id, "^b%x")) then
@@ -1930,7 +1931,7 @@ local function make_pictures(p: Picker, list: { number })
 	local wait = clamp(SETTINGS.picture_wait, 0.3, 4)
 	ui.make = { list = list, i = 0, t = 0, step = "settle", settle = if ui.move ~= 1 then 2.5 else 1.5, shot = shot, high = high,
 		least = 500 * wait, most = (if slow then 1800 else 900) * wait, made = 0, missed = 0, unfit = 0, row = 0, began = vise.time.clock(), reply = "" }
-	set_move(1)
+	Outfit.set_move(1)
 	log(string.format("making %d pictures of %s", #list, p.key))
 	fresh_buttons()
 end
