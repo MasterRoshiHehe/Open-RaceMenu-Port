@@ -1,0 +1,25 @@
+# Pushing a tag such as v1.2.3 packs the download and publishes it as a release.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check that the tag matches release/VERSION
+        run: test "$GITHUB_REF_NAME" = "v$(cat release/VERSION)"
+      - name: Pack the download
+        run: bash release/pack.sh
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$(cat release/TITLE)" --notes-file release/NOTES.md
