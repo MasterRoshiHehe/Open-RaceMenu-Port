@@ -9,16 +9,20 @@
  *   racemenu_read          -> event "racemenu.state" / "racemenu.list" / "racemenu.look"
  *                             {"n":number,"i":part,"of":parts,"t":text}
  *
- * While the menu is open it also reads the mouse and the keys the menu uses, and
- * keeps them from the game and from other mods' hotkeys (VISE's scripts have no
- * mouse position, and the game may be played with a controller):
+ * While the menu is open it also reads mouse, keyboard and controller for the menu, and
+ * keeps them from the game's window and from other mods' hotkeys (gate.c):
  *
- *   event "racemenu.input" {"m":moved,"x":0..1,"y":0..1,"dx":way,"dy":way,"b":buttons,"w":wheel,"k":"13 65"}
+ *   event "racemenu.input" {"m":moved,"x":0..1,"y":0..1,"dx":way,"dy":way,"b":buttons,"w":wheel,"k":"13 65",
+ *                           "p":controller buttons or -1,"a":"lx ly rx ry"}
  *
- * No game hooks, no memory writes, no natives. The mouse is asked where it is; its
+ * And it keeps the character from harm and lets her dance, walk and run (her.c):
+ *
+ *   event "racemenu.move"  {"c":"walk"}                    asks for a move
+ *   event "racemenu.said"  {"t":text}                      a line for the player
+ *
+ * No game hooks and no writes to the game's memory. The mouse is asked where it is; its
  * buttons and wheel come from the messages of the game's window (WH_GETMESSAGE on that
- * thread), keys from a low level keyboard hook. Both are gone when the menu is closed.
- * Where Windows does not call the keyboard hook, VISE's scripts see the keys themselves.
+ * thread, gone when the menu is closed), keys and controller are asked for directly.
  */
 #define WIN32_LEAN_AND_MEAN
 #define PSAPI_VERSION 2
@@ -30,8 +34,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "vise.h"
+#include "gate.h"
+#include "her.h"
 
-#define RM_VERSION "0.4.1"
+#define RM_VERSION "0.5.0"
 #define WIRE_VERSION 1
 #define PART 20000    /* text bytes per event; escaped it stays below VISE's 32768 */
 #define MOST 1000000  /* a text longer than this is a mistake */
@@ -41,7 +47,7 @@ typedef void (*fn_send)(const unsigned char *text, size_t len);
 typedef size_t (*fn_read)(unsigned int what, unsigned int *seen, unsigned char *out, size_t room);
 
 static const vise_host_api_v1 *g_host;
-static vise_handle_t g_tick, g_sub;
+static vise_handle_t g_tick, g_sub, g_sub_move;
 static fn_send g_send;
 static fn_read g_read;
 static int g_wrong;          /* vi_body is there, but its interface is another one */
@@ -188,8 +194,13 @@ static struct {
     LONG64 pulled, up_since[3];
     unsigned char key[256];         /* 1: down, 2: pressed since it was last told */
 } g_in;                             /* only what was kept from the game */
-static struct counts { int moves, clicks, wheel, keys; DWORD deaf; } g_count; /* since the menu came, for the log */
-static char g_told[600];
+static struct counts { int moves, clicks, wheel, keys, pads; DWORD deaf; } g_count; /* since the menu came, for the log */
+static char g_told[900];
+static unsigned char g_before[256]; /* down since before the menu came: nothing to the menu until it is let go */
+static ULONGLONG g_new[256];         /* when its last press was noticed */
+static unsigned char g_ate[256];    /* its press was taken out of the game's messages */
+static int g_pad_before, g_pad_was, g_pad_ok;
+static ULONGLONG g_pad_end;
 
 static int is_down(int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; }
 
@@ -258,11 +269,66 @@ static void look_at_mouse(void)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+/* Asks for every key. The menu gets them, and nobody else does (gate.c). With Ctrl, Alt or Windows held down a key is
+ * not for the menu. Mouse buttons come as messages. */
+static void look_at_keys(void)
+{
+    int shut = input_window() != NULL, i, chord;
+    if (shut && !g_shut) {          /* what is down now was pressed before */
+        for (i = 8; i < 256; i++) g_before[i] = (unsigned char)is_down(i);
+        InterlockedExchange(&g_shut, 1);
+    } else if (!shut && g_shut) {   /* what is down now stays hidden until it is let go */
+        for (i = 1; i < 256; i++) InterlockedExchange(&g_key_shut[i], is_down(i));
+        InterlockedExchange(&g_shut, 0);
+    }
+    if (!shut) {
+        for (i = 1; i < 256; i++) if (g_key_shut[i] && !is_down(i)) InterlockedExchange(&g_key_shut[i], 0);
+        return;
+    }
+    chord = is_down(VK_CONTROL) || is_down(VK_MENU) || is_down(VK_LWIN) || is_down(VK_RWIN);
+    AcquireSRWLockExclusive(&g_lock);
+    for (i = 8; i < 0xFF; i++) {
+        int down = is_down(i);
+        if (!down) { g_before[i] = 0; g_in.key[i] &= 2; continue; }
+        if (g_before[i] || (g_in.key[i] & 1) || gate_passes((unsigned)i) || (i >= VK_LSHIFT && i <= VK_RMENU)) continue;
+        if (chord) { g_before[i] = 1; continue; }
+        g_in.key[i] = 3;
+        g_new[i] = GetTickCount64();
+        g_count.keys++;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
 /* Buttons and wheel, as the game's window is about to get them: the menu's are taken out. */
 static LRESULT CALLBACK on_message(int code, WPARAM removed, LPARAM lp)
 {
     MSG *m = (MSG *)lp;
     int bit = 0, down = 0, keep = 0;
+    if (code == HC_ACTION && removed == PM_REMOVE && m->message >= WM_KEYFIRST && m->message <= WM_KEYLAST) {
+        unsigned int vk = (unsigned int)m->wParam & 0xFF;
+        if (m->message == WM_KEYUP || m->message == WM_SYSKEYUP) { /* the game hears of it only if it heard of the press */
+            keep = g_ate[vk];
+            g_ate[vk] = 0;
+        } else if (m->message == WM_KEYDOWN) {
+            keep = (g_shut || g_ate[vk]) && !gate_passes(vk);
+            if (keep && !(m->lParam & 0x40000000)) { /* a repeat of one the game has: its end is the game's too */
+                g_ate[vk] = 1;
+                AcquireSRWLockExclusive(&g_lock);
+                /* Pressed and let go between two looks: only the message tells. */
+                if (g_shut && !g_before[vk] && !(g_in.key[vk] & 1) && GetTickCount64() - g_new[vk] > 250
+                    && !(gate_key(VK_CONTROL) | gate_key(VK_MENU))) {
+                    g_in.key[vk] = 3;
+                    g_new[vk] = GetTickCount64();
+                    g_count.keys++;
+                }
+                ReleaseSRWLockExclusive(&g_lock);
+            }
+        } else if (m->message != WM_SYSKEYDOWN) {
+            keep = g_shut != 0;     /* letters; Alt with a key goes through: Alt+F4 */
+        }
+        if (keep) m->message = WM_NULL;
+        return CallNextHookEx(NULL, code, removed, lp);
+    }
     if (code != HC_ACTION || removed != PM_REMOVE || m->message < WM_MOUSEFIRST || m->message > WM_MOUSELAST)
         return CallNextHookEx(NULL, code, removed, lp);
     switch (m->message) {
@@ -294,41 +360,11 @@ static LRESULT CALLBACK on_message(int code, WPARAM removed, LPARAM lp)
     return CallNextHookEx(NULL, code, removed, lp);
 }
 
-/* The keys the menu knows, and those that write a name. */
-static int menu_key(DWORD k)
-{
-    return k == VK_BACK || k == VK_TAB || k == VK_RETURN || k == VK_ESCAPE || k == VK_SPACE || (k >= VK_PRIOR && k <= VK_DOWN)
-        || (k >= '0' && k <= '9') || (k >= 'A' && k <= 'Z') || (k >= VK_OEM_1 && k <= VK_OEM_3) || (k >= VK_OEM_4 && k <= VK_OEM_7);
-}
-
-static LRESULT CALLBACK on_key(int code, WPARAM msg, LPARAM lp)
-{
-    const KBDLLHOOKSTRUCT *e = (const KBDLLHOOKSTRUCT *)lp;
-    int keep = 0;
-    if (code != HC_ACTION || e->vkCode > 255 || !menu_key(e->vkCode)) return CallNextHookEx(NULL, code, msg, lp);
-    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
-        AcquireSRWLockExclusive(&g_lock);
-        keep = g_in.key[e->vkCode] & 1;
-        g_in.key[e->vkCode] &= 2;
-        ReleaseSRWLockExclusive(&g_lock);
-    } else if (g_in.key[e->vkCode] & 1) { /* still held; the menu may be gone by now, and the game must not get the rest */
-        keep = 1;
-    } else if (input_window() && !is_down(VK_MENU) && !is_down(VK_CONTROL) && !is_down(VK_LWIN) && !is_down(VK_RWIN)
-               && !is_down((int)e->vkCode)) { /* one that is down already was pressed before the menu came */
-        AcquireSRWLockExclusive(&g_lock);
-        g_in.key[e->vkCode] = 3;
-        g_count.keys++;
-        ReleaseSRWLockExclusive(&g_lock);
-        keep = 1;
-    }
-    return keep ? 1 : CallNextHookEx(NULL, code, msg, lp);
-}
-
 /* Something that was kept from the game is still held down. */
 static int holding(void)
 {
     int i;
-    for (i = 0; i < 256; i++) if (g_in.key[i] & 1) return 1;
+    for (i = 0; i < 256; i++) if (g_key_shut[i] || g_ate[i]) return 1;
     return g_in.buttons != 0;
 }
 
@@ -338,8 +374,15 @@ static DWORD WINAPI input_thread(void *self)
     fn_dpi dpi = (fn_dpi)(void *)GetProcAddress(GetModuleHandleA("user32.dll"), "SetThreadDpiAwarenessContext");
     MSG msg;
     if (dpi) dpi((HANDLE)(INT_PTR)-4); /* real pixels, per monitor */
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); /* every key waits for this */
-    HHOOK keys = SetWindowsHookExW(WH_KEYBOARD_LL, on_key, (HINSTANCE)self, 0), messages = NULL;
+    static int hooked;
+    char report[160];
+    if (!hooked) {                  /* once, and for good: with the menu closed the detours only pass on */
+        hooked = 1;
+        gate_install(report, sizeof report);
+        logf_(VISE_LOG_INFO, "racemenu: other mods' hotkeys: %s", report);
+    }
+    gate_me(0, 1);
+    HHOOK messages = NULL;
     DWORD of = 0;
     ULONGLONG end = 0;
     for (;;) {
@@ -354,12 +397,14 @@ static DWORD WINAPI input_thread(void *self)
             g_count.deaf = messages ? 0 : GetLastError();
         }
         look_at_mouse();
+        look_at_keys();
         if (g_open) end = 0;
         else if (!end) end = GetTickCount64() + 3000;
-        if (end && (!holding() || GetTickCount64() > end)) break;
+        if (end && !g_shut && (!holding() || GetTickCount64() > end)) break;
     }
+    for (int i = 0; i < 256; i++) { g_key_shut[i] = 0; g_ate[i] = 0; }
+    gate_me(0, 0);
     if (messages) UnhookWindowsHookEx(messages);
-    if (keys) UnhookWindowsHookEx(keys);
     Sleep(100);                     /* on_message may still be on its way out in the game's thread */
     InterlockedExchange(&g_running, 0);
     FreeLibraryAndExitThread((HMODULE)self, 0);
@@ -379,19 +424,55 @@ static void start_input(void)
     FreeLibrary(self);              /* g_running stays set: said once */
 }
 
+/* The controller for the menu. 0: none was found here, then VISE's scripts have to look themselves. */
+static int look_at_pad(pad_t *p)
+{
+    int down;
+    if (!g_shut) { p->buttons = 0; return g_pad_ok; }
+    if (!gate_read_pad(p)) {
+        InterlockedExchange(&g_pad_shut, 0);
+        return g_pad_ok = 0;
+    }
+    down = p->buttons;
+    if (!g_pad_shut) g_pad_before = ~0;
+    g_pad_before &= down;            /* pressed before the menu came */
+    p->buttons = down & ~g_pad_before;
+    if (p->buttons & ~g_pad_was) g_count.pads++;
+    g_pad_was = p->buttons;
+    InterlockedExchange(&g_pad_shut, 1);
+    g_pad_end = 0;
+    return g_pad_ok = 1;
+}
+
+/* The menu does not take the controller any more: others get it once everything on it was let go. */
+static void free_pad(void)
+{
+    pad_t p;
+    if (!g_pad_shut) return;
+    if (!g_pad_end) g_pad_end = GetTickCount64() + 2000;
+    if (!gate_read_pad(&p) || p.buttons == 0 || GetTickCount64() > g_pad_end) {
+        InterlockedExchange(&g_pad_shut, 0);
+        g_pad_end = 0;
+    }
+}
+
 static void tell_input(void)
 {
     char out[sizeof g_told];
     int n, i, news, held = 0;
+    pad_t pad = { 0, 0, 0, 0, 0 };
+    int have = look_at_pad(&pad);
     AcquireSRWLockExclusive(&g_lock);
     if (!input_window()) {          /* another window is in front: what is let go there is not heard here */
         g_in.buttons = g_in.tapped = g_in.wheel = g_in.placed = 0;
         memset(g_in.key, 0, sizeof g_in.key);
     }
     news = g_in.moved || g_in.wheel;
-    held = g_in.buttons | g_in.tapped;
-    n = sprintf(out, "{\"m\":%d,\"x\":%.5f,\"y\":%.5f,\"dx\":%.5f,\"dy\":%.5f,\"b\":%d,\"w\":%d,\"k\":\"",
-                g_in.moved, g_in.x, g_in.y, g_in.dx, g_in.dy, g_in.buttons | g_in.tapped, g_in.wheel);
+    held |= g_in.buttons | g_in.tapped;
+    n = sprintf(out, "{\"m\":%d,\"x\":%.5f,\"y\":%.5f,\"dx\":%.5f,\"dy\":%.5f,\"b\":%d,\"w\":%d,\"p\":%d,\"a\":\"%.2f %.2f %.2f %.2f\",\"k\":\"",
+                g_in.moved, g_in.x, g_in.y, g_in.dx, g_in.dy, g_in.buttons | g_in.tapped, g_in.wheel,
+                have ? pad.buttons : -1, pad.lx, pad.ly, pad.rx, pad.ry);
+    if (have) held = 1;
     for (i = 0; i < 256; i++) {
         held |= g_in.key[i];
         if (g_in.key[i] && n < (int)sizeof out - 10) n += sprintf(out + n, "%d ", i);
@@ -410,6 +491,7 @@ static void tell_input(void)
 static void tick_input(void)
 {
     InterlockedExchange64(&g_beat, (LONG64)GetTickCount64());
+    if (!g_shut) free_pad();
     if (!g_open) return;
     start_input();
     tell_input();
@@ -424,9 +506,11 @@ static void set_open(int open)
     if (!g_running) { g_in.buttons = 0; memset(g_in.key, 0, sizeof g_in.key); }
     ReleaseSRWLockExclusive(&g_lock);
     g_told[0] = 0;
+    g_pad_ok = g_pad_was = 0;
+    g_pad_before = ~0;
     if (open) memset(&g_count, 0, offsetof(struct counts, deaf));
-    else logf_(VISE_LOG_INFO, "racemenu: input: %d moves, %d clicks, %d wheel, %d keys kept from the game%s; button hook %lu",
-               g_count.moves, g_count.clicks, g_count.wheel, g_count.keys,
+    else logf_(VISE_LOG_INFO, "racemenu: input: %d moves, %d clicks, %d wheel, %d keys, %d controller presses%s; button hook %lu",
+               g_count.moves, g_count.clicks, g_count.wheel, g_count.keys, g_count.pads,
                g_in.pulls >= 3 ? ", the game holds the mouse in the middle" : "", g_count.deaf);
     InterlockedExchange(&g_open, open);
 }
@@ -462,6 +546,7 @@ static void carry(unsigned int what)
     }
     free(json);
     g_seen[what] = seen;
+    if (what == 2) her_look((const char *)g_buf, len);
     if (what == 0) set_open(len > 6 && memcmp(g_buf, "open\t1", 6) == 0);
 }
 
@@ -490,6 +575,21 @@ static void VISE_CALL on_cmd(void *user, vise_str_view_t name, vise_str_view_t p
     }
 }
 
+static char g_move[32];            /* the last move that was asked for; the tick starts it */
+static void VISE_CALL on_move(void *user, vise_str_view_t name, vise_str_view_t payload)
+{
+    (void)user; (void)name;
+    int n = payload.data ? rm_parse_cmd(payload.data, payload.len, g_move, sizeof g_move - 1) : -1;
+    g_move[n > 0 && g_open ? n : 0] = 0;
+}
+static void her_log(const char *t) { logf_(VISE_LOG_INFO, "racemenu: %s", t); }
+static void tell_player(const char *t) /* plain words only */
+{
+    char json[300];
+    vise_str_view_t name = { "racemenu.said", 13 }, p = { json, (size_t)snprintf(json, sizeof json, "{\"t\":\"%s\"}", t) };
+    g_host->emit_event(g_host->ctx, name, p, VISE_EVENT_EMIT_DEFERRED);
+}
+
 static void VISE_CALL on_tick(void *user, double dt)
 {
     (void)user;
@@ -505,6 +605,8 @@ static void VISE_CALL on_tick(void *user, double dt)
     carry(1);
     carry(2);
     tick_input();
+    if (g_move[0]) { her_move(g_move); g_move[0] = 0; }
+    her_tick(g_open && (LONG64)GetTickCount64() - g_word <= 4000);
 }
 
 #define HAS(field) (host->size >= offsetof(vise_host_api_v1, field) + sizeof(host->field) && host->field)
@@ -525,7 +627,11 @@ __declspec(dllexport) vise_status_t VISE_CALL vise_plugin_init(const vise_host_a
     g_buf = (unsigned char *)malloc(g_room);
     if (!g_buf) return VISE_ERR_NOT_SUPPORTED;
     g_host = host;
-    vise_str_view_t ev = { "racemenu.cmd", 12 };
+    vise_str_view_t ev = { "racemenu.cmd", 12 }, ev_move = { "racemenu.move", 13 };
+    if (HAS(invoke_native)) her_bind(host, her_log);
+    else logf_(VISE_LOG_WARN, "racemenu: this VISE has no natives: no protection and no moves");
+    her_says = tell_player;
+    host->subscribe_event(host->ctx, ev_move, on_move, NULL, &g_sub_move);
     vise_status_t a = host->subscribe_event(host->ctx, ev, on_cmd, NULL, &g_sub);
     vise_status_t b = a == VISE_OK ? host->register_tick(host->ctx, on_tick, NULL, &g_tick) : a;
     if (b != VISE_OK) {
@@ -542,8 +648,11 @@ __declspec(dllexport) void VISE_CALL vise_plugin_shutdown(const vise_host_api_v1
 {
     if (!g_host || host != g_host) return;
     if (HAS(unsubscribe_event) && vise_handle_valid(g_sub)) host->unsubscribe_event(host->ctx, g_sub);
+    if (HAS(unsubscribe_event) && vise_handle_valid(g_sub_move)) host->unsubscribe_event(host->ctx, g_sub_move);
     if (HAS(unregister_tick) && vise_handle_valid(g_tick)) host->unregister_tick(host->ctx, g_tick);
     set_open(0);
+    her_tick(0);
+    InterlockedExchange(&g_pad_shut, 0);
     g_host = NULL;
     g_send = NULL;
     g_read = NULL;

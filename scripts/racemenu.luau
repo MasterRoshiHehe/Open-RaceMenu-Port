@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.4.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.5.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
 -- work in it at any time, whatever the game itself is played with. The sliders are vi_body.asi's (the CBBE body mod);
@@ -116,6 +116,55 @@ local function has(r: Row, flag: string): boolean
 	return string.find(r.flags, flag, 1, true) ~= nil
 end
 
+-- What the character can do in front of the camera; racemenu.asi starts it. The dances are the game's own scenarios, by the
+-- hash of their names (VISE's scenario list).
+local MOVES: { { string } } = {
+	{ "Stand still", "still" },
+	{ "Walk", "walk" },
+	{ "Run", "run" },
+	{ "Sprint", "sprint" },
+	{ "Hip-Hop, easy", "0x24B4D1A8" },
+	{ "Hip-Hop", "0x2D4B22B4" },
+	{ "Hip-Hop, wild", "0xA9227024" },
+	{ "Latin, easy", "0x77B9DB1C" },
+	{ "Latin", "0x562CB17D" },
+	{ "Latin, wild", "0xC8C29E86" },
+	{ "Techno, easy", "0x431C74E2" },
+	{ "Techno", "0x7785B0CE" },
+	{ "Techno, wild", "0xAF92DD46" },
+	{ "Techno, hands up", "0xC3ED327F" },
+	{ "Rock, easy", "0x34958448" },
+	{ "Rock", "0x6BDDE801" },
+	{ "Rock, wild", "0x7801796B" },
+	{ "Drunk dancing", "0x49BEC0A6" },
+	{ "Stretch", "0x65591ABB" },
+	{ "Stretch the arms", "0xD9FB3C93" },
+}
+local MOVE_ROW = "move"
+
+-- The menu's own row, which vi_body does not know: under the clothes in Body, and where a search asks for it.
+local function add_move_row(to: { Row }, now: { [string]: string })
+	local at, tab = 0, 0
+	if (now.find or "") ~= "" then
+		for w in string.gmatch(string.lower(now.find), "%S+") do
+			if not string.find("body preview animation dance dancing walk walking run running stretch", w, 1, true) then
+				return
+			end
+		end
+	else
+		for i, r in ipairs(to) do
+			if r.heading == "Clothes" then
+				at, tab = i, r.tab
+			end
+		end
+		if at == 0 then
+			return
+		end
+	end
+	table.insert(to, at + 1, { id = MOVE_ROW, tab = tab, heading = "Preview", name = "Animation", value = "", kind = "m", flags = "",
+		at = 0, min = 0, max = 0, base = 0, was = 0 })
+end
+
 local function read_state(text: string)
 	local new_kv: { [string]: string } = {}
 	local new_rows: { Row } = {}
@@ -139,6 +188,7 @@ local function read_state(text: string)
 			new_kv[f[1]] = f[2]
 		end
 	end
+	add_move_row(new_rows, new_kv)
 	kv, rows = new_kv, new_rows
 	tabs = if kv.tabs then string.split(kv.tabs, "|") else tabs
 	items = {}
@@ -159,7 +209,8 @@ end
 
 type Option = { label: string, run: () -> (), now: string? }
 type Dialog = { title: string, text: string, options: { Option }, sel: number, back: () -> () }
-type Picker = { id: string, name: string, numbers: { number }, names: { string }, sel: number, on: number, start: number, rest: number }
+type Picker = { id: string, name: string, numbers: { number }, names: { string }, sel: number, on: number, start: number, rest: number,
+	put: ((number) -> ())? } -- nil: vi_body does it
 type Keys = { title: string, text: string, row: number, col: number, shift: boolean, live: boolean,
 	done: (string) -> (), back: () -> () }
 
@@ -183,6 +234,7 @@ local ui = {
 	pad = true, -- the last button came from a controller
 	shot = nil :: string?, -- chosen with R3, until the category changes
 	light = 1,
+	move = 1, -- what the character does, a line of MOVES
 	mouse = false, -- the pointer is shown: the mouse was used last
 	loose = false, -- the list was moved with the wheel and does not follow the chosen row
 	drawn = false, -- the open menu has been on the screen
@@ -241,6 +293,8 @@ local BINDS: { [string]: Bind } = {
 	find = { pad = { "VIEW", "TOUCHPAD" }, keys = {}, letters = { 0x46 } }, -- F
 	save = { pad = { "START" }, keys = { 0x09 } }, -- Tab
 	bare = { pad = {}, keys = {}, letters = { 0x4E } }, -- N; on the controller L1 + the button of "reset"
+	move = { pad = {}, keys = {}, letters = { 0x4D } }, -- M; on the controller L1 + the button of "undo"
+	capitals = { pad = { "LB" }, keys = {} },
 }
 
 -- Mouse and keyboard, from racemenu.asi while the menu is open: it keeps them from the game, and VISE does not see them then.
@@ -270,6 +324,25 @@ local function bit(set: number, one: number): boolean
 	return bit32.band(set, one) ~= 0
 end
 
+-- The controller comes from racemenu.asi too: while the menu is open every other mod, and VISE, sees one that nobody touches.
+local pad = { on = false, buttons = 0, new = 0, axes = {} :: { [string]: number } }
+local PAD_BITS: { [string]: number } = {
+	DPAD_UP = 0x1, DPAD_DOWN = 0x2, DPAD_LEFT = 0x4, DPAD_RIGHT = 0x8, START = 0x10, VIEW = 0x20, L3 = 0x40, R3 = 0x80,
+	LB = 0x100, RB = 0x200, A = 0x1000, B = 0x2000, X = 0x4000, Y = 0x8000, LT = 0x10000, RT = 0x20000, TOUCHPAD = 0x80000,
+}
+local function pad_down(name: string): boolean
+	if pad.on then
+		return bit(bit32.bor(pad.buttons, pad.new), PAD_BITS[name] or 0)
+	end
+	return vise.input.pad_is_down(name :: any)
+end
+local function pad_axis(name: string): number
+	if pad.on then
+		return pad.axes[name] or 0
+	end
+	return vise.input.pad_axis(name :: any)
+end
+
 vise.events.on("racemenu.input", function(payload: any)
 	if type(payload) ~= "table" or not ui.open then
 		return
@@ -283,6 +356,16 @@ vise.events.on("racemenu.input", function(payload: any)
 		end
 	end
 	mouse.keys = keys
+	local buttons = tonumber(payload.p) or -1
+	pad.on = buttons >= 0
+	if pad.on then
+		pad.new = bit32.bor(pad.new, bit32.band(buttons, bit32.bnot(pad.buttons))) -- a short press is not lost
+		pad.buttons = buttons
+		local a = string.split(tostring(payload.a or ""), " ")
+		for i, name in ipairs({ "LX", "LY", "RX", "RY" }) do
+			pad.axes[name] = tonumber(a[i] or "") or 0
+		end
+	end
 	mouse.down = tonumber(payload.b) or 0
 	mouse.wheel += tonumber(payload.w) or 0
 	local x, y = tonumber(payload.x), tonumber(payload.y)
@@ -301,12 +384,12 @@ local held: { [string]: number } = {} -- seconds since the press; below 0: was d
 
 local function is_down(name: string, b: Bind, letters: boolean): (boolean, boolean)
 	for _, p in ipairs(b.pad) do
-		if vise.input.pad_is_down(p :: any) then
+		if pad_down(p) then
 			return true, true
 		end
 	end
 	if name == "up" or name == "down" or name == "left" or name == "right" then
-		local x, y = vise.input.pad_axis("LX"), vise.input.pad_axis("LY")
+		local x, y = pad_axis("LX"), pad_axis("LY")
 		local flat = math.abs(x) > math.abs(y)
 		local v = if name == "up" then y elseif name == "down" then -y elseif name == "right" then x else -x
 		if v > 0.6 and flat == (name == "left" or name == "right") then
@@ -354,8 +437,12 @@ local function read_buttons(dt: number)
 		mouse.asked = nil
 		hits[asked] = true
 	end
-	if hits.reset and vise.input.pad_is_down("LB") and ui.keys == nil then
-		hits.reset, hits.bare = false, true
+	if pad_down("LB") and ui.keys == nil then
+		if hits.reset then
+			hits.reset, hits.bare = false, true
+		elseif hits.undo then
+			hits.undo, hits.move = false, true
+		end
 	end
 end
 
@@ -564,15 +651,15 @@ local function run_scene(dt: number)
 		return
 	end
 	-- The right stick turns and zooms; with L1 held it moves up and down.
-	local rx, ry = vise.input.pad_axis("RX"), vise.input.pad_axis("RY")
-	local l1 = vise.input.pad_is_down("LB")
+	local rx, ry = pad_axis("RX"), pad_axis("RY")
+	local l1 = pad_down("LB")
 	if ui.keys == nil then
 		local function key(plus: number, minus: number): number
 			return (if key_down(plus) then 1 else 0) - (if key_down(minus) then 1 else 0)
 		end
 		rx += key(0x44, 0x41) -- D, A
 		ry += key(0x57, 0x53) -- W, S
-		l1 = l1 or vise.input.is_key_down(0x10)
+		l1 = l1 or key_down(0x10)
 	end
 	if rx ~= 0 then
 		scene.yaw += (if SETTINGS.invert_turn then -rx else rx) * dt * 2.4
@@ -719,6 +806,8 @@ local function on_open()
 	ui.mouse, ui.loose = false, false
 	mouse.down, mouse.was, mouse.wheel, mouse.keys, mouse.new_keys = 0, 0, 0, {}, {}
 	mouse.turning, mouse.asked = false, nil
+	pad.on, pad.buttons, pad.new, pad.axes = false, 0, 0, {}
+	ui.move = 1
 	fresh_buttons()
 	-- The camera waits for the first picture of the menu (see tick).
 	ui.drawn, ui.undrawn, ui.draw_error = false, 0, ""
@@ -732,6 +821,7 @@ local function on_close()
 	ui.open = false
 	ui.dialog, ui.pick, ui.keys = nil, nil, nil
 	ui.block_until = vise.time.clock() + 0.5
+	pad.on = false
 	stop_scene(false)
 	log("closed")
 end
@@ -792,6 +882,12 @@ vise.events.on("racemenu.state", function(payload: any)
 		end
 	end
 	ui.notice = number or ""
+end)
+
+vise.events.on("racemenu.said", function(payload: any)
+	if ui.open and type(payload) == "table" and type(payload.t) == "string" then
+		say(payload.t)
+	end
 end)
 
 vise.events.on("racemenu.look", function(payload: any)
@@ -962,8 +1058,29 @@ local function leave()
 	ask("Done?", about, options, if unused then 2 else 1)
 end
 
+-- Dancing, walking, running: racemenu.asi does it.
+local function set_move(n: number)
+	if n ~= ui.move then
+		ui.move = n
+		vise.events.emit("racemenu.move", { c = MOVES[n][2] })
+	end
+end
+
+local function pick_move()
+	local p: Picker = { id = MOVE_ROW, name = "Animation", numbers = {}, names = {}, sel = ui.move, on = ui.move, start = ui.move,
+		rest = 0, put = set_move }
+	for i, m in ipairs(MOVES) do
+		p.numbers[i], p.names[i] = i, m[1]
+	end
+	ui.want_list = ""
+	ui.pick = p
+	fresh_buttons()
+end
+
 local function press_row(r: Row)
-	if r.kind == "o" then
+	if r.kind == "m" then
+		pick_move()
+	elseif r.kind == "o" then
 		ui.want_list = r.id
 		send("list\t" .. r.id)
 	elseif r.kind == "t" or r.kind == "s" then
@@ -994,6 +1111,10 @@ local function bare_button()
 end
 
 local function step_row(r: Row, dir: number, size: number)
+	if r.kind == "m" then
+		set_move((ui.move - 1 + dir) % #MOVES + 1)
+		return
+	end
 	send("step\t" .. r.id .. "\t" .. dir .. "\t" .. size)
 end
 
@@ -1018,7 +1139,7 @@ local function list_page(dt: number)
 			if pressed(side, if r.kind == "n" then 0.06 else 0.26, dt) then
 				-- L1 held: small steps. Kept pressed for a while: big ones.
 				local size = 1
-				if vise.input.pad_is_down("LB") or key_down(0x10) then
+				if pad_down("LB") or key_down(0x10) then
 					size = 0
 				elseif t > 1.5 then
 					size = 2
@@ -1027,8 +1148,12 @@ local function list_page(dt: number)
 			end
 		end
 	end
-	if hits.accept and r then
+	if hits.move then
+		pick_move()
+	elseif hits.accept and r then
 		press_row(r)
+	elseif hits.reset and r and r.kind == "m" then
+		set_move(1)
 	elseif hits.reset and r and r.kind ~= "a" then
 		send("reset\t" .. r.id)
 	elseif hits.undo then
@@ -1065,7 +1190,11 @@ local function pick_page(p: Picker, dt: number)
 	local function put(i: number)
 		if p.on ~= i then
 			p.on = i
-			send("pick\t" .. p.id .. "\t" .. p.numbers[i])
+			if p.put then
+				p.put(p.numbers[i])
+			else
+				send("pick\t" .. p.id .. "\t" .. p.numbers[i])
+			end
 		end
 	end
 	local function shut()
@@ -1172,7 +1301,7 @@ local function keys_page(k: Keys, dt: number)
 		rub()
 	elseif hits.undo and k.text ~= "" then
 		add(" ")
-	elseif vise.input.pad_just_pressed("LB") then
+	elseif hits.capitals then
 		k.shift = not k.shift
 	elseif hits.save or (hits.accept and not ui.pad) then
 		done()
@@ -1274,6 +1403,7 @@ end
 -- After the camera has used them.
 local function mouse_done()
 	mouse.dx, mouse.dy, mouse.wheel, mouse.new_keys = 0, 0, 0, {}
+	pad.new = 0
 end
 
 -- The app on the phone ---------------------------------------------------------
@@ -1637,7 +1767,7 @@ local LIST_Y, LIST_END = 236, 926
 
 -- The button a hint stands for, by the name it is drawn under.
 local HINTS: { [string]: string } = { A = "accept", B = "back", X = "reset", Y = "undo", RB = "redo", LT = "prev", RT = "next",
-	L3 = "light", R3 = "shot", VIEW = "find", MENU = "save", N = "bare" }
+	L3 = "light", R3 = "shot", VIEW = "find", MENU = "save", N = "bare", M = "move" }
 local function button_zone(name: string, x: number, y: number, w: number, h: number)
 	local bind = HINTS[name]
 	if bind then
@@ -1732,7 +1862,7 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 		end
 	else
 		text(tx, ty, fit(r.name, 24, 262), 24, ink, a, if hot then 1 else 0)
-		local value = fit(r.value, 22, 250)
+		local value = fit(if r.kind == "m" then MOVES[ui.move][1] else r.value, 22, 250)
 		text(x + w - 38, ty + 1, value, 22, mark, a, 0, 2)
 		if hot or near then
 			local left = x + w - 50 - wide(value, 22)
@@ -1848,6 +1978,10 @@ local function bare_hint(): { string }
 	return if ui.pad then { "LB", what, "X" } else { "N", what }
 end
 
+local function move_hint(): { string }
+	return if ui.pad then { "LB", "Animation", "Y" } else { "M", "Animation" }
+end
+
 local function draw_list()
 	local find_text = kv.find or ""
 	panel_head(if find_text ~= "" then "Search: " .. find_text else tabs[ui.tab + 1] or "")
@@ -1889,7 +2023,7 @@ local function draw_list()
 	end
 	local list = {}
 	if r then
-		if r.kind == "o" then
+		if r.kind == "o" or r.kind == "m" then
 			table.insert(list, { "A", "List" })
 			table.insert(list, { "LR", "Change" })
 		elseif r.kind == "n" then
@@ -1911,6 +2045,7 @@ local function draw_list()
 	if (kv.bare or "") ~= "" then
 		table.insert(list, bare_hint())
 	end
+	table.insert(list, move_hint())
 	table.insert(list, { "VIEW", "Search" })
 	table.insert(list, { "MENU", "Presets" })
 	table.insert(list, { "RS", "Camera" })
