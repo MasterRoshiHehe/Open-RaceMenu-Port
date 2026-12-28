@@ -25,6 +25,7 @@
 #define N_FREEZE               0x294E68AB82610485ull /* (entity, on) */
 #define N_CLEAR_TASKS          0x834CDF67555CB075ull /* (ped, b, b), at once */
 #define N_SCENARIO             0xEDD6EAB0ADB4ABC9ull /* (ped, u32, ms, enter, u32, heading, b) */
+#define N_SCENARIO_AT           0xCB50C32EB2E09E03ull /* (ped, u32, vec3, heading, ms, sit, put there, u32, f32, b) */
 #define N_IN_SCENARIO          0x7D37D33C55ECA06Bull /* (ped, b) -> b */
 #define N_GO                   0xB0E190742894A84Bull /* (ped, 80 bytes) */
 
@@ -40,7 +41,8 @@ void (*her_says)(const char *);
 static struct {
     ent_t safe;                     /* who cannot be hurt now */
     ULONGLONG again;
-    int mode, way, known, told;
+    int mode, way, known, told, second;
+    uint32_t scenario;
     ent_t ped;                      /* who moves */
     float ratio, heading;
     v3 at, last;                    /* where she stood, and where she was a moment ago */
@@ -165,7 +167,8 @@ void her_move(const char *what)
         if (apart(where(p), h.at) > 0.25f) put(p, h.at);
         turn(p, h.heading);
     }
-    h.told = 0;
+    h.told = h.second = 0;
+    h.scenario = (uint32_t)scenario;
     if (scenario) {
         call_t k;
         h.mode = DANCE;
@@ -267,12 +270,22 @@ void her_tick(int open)
     }
     if (h.mode != STILL && !same(p, h.ped)) { h.mode = STILL; return; }
     if (h.mode == WALK) walking(now);
-    if (h.mode == DANCE && !h.told && now - h.since > 3000) {
+    if (h.mode == DANCE && !h.told && now - h.since > 2000) {
         call_t k;
-        h.told = 1;
         begin(&k); e(&k, p); u(&k, 0);
-        if (go(&k, N_IN_SCENARIO) && !(k.c.returns[0] & 0xFF)) {
-            say("the dance did not start");
+        if (!go(&k, N_IN_SCENARIO) || k.c.returns[0] & 0xFF) {
+            h.told = 1;
+            say("the dance goes, way %d", h.second + 1);
+        } else if (!h.second) {     /* the other native for it: at a place, and she is put there */
+            h.second = 1;
+            h.since = now;
+            clear_tasks(p);
+            begin(&k);
+            e(&k, p); u(&k, h.scenario); v(&k, h.at); f(&k, h.heading); u(&k, (uint32_t)-1); u(&k, 0); u(&k, 1); u(&k, 0); f(&k, -1); u(&k, 0);
+            go(&k, N_SCENARIO_AT);
+        } else {
+            h.told = 1;
+            say("the dance did not start either way");
             if (her_says) her_says("This one does not start here. Try another, or a place with more room.");
         }
     }

@@ -35,9 +35,11 @@
 #include <string.h>
 #include "vise.h"
 #include "gate.h"
+#include "pointer.h"
 #include "her.h"
+#include "pics.h"
 
-#define RM_VERSION "0.5.0"
+#define RM_VERSION "0.6.0"
 #define WIRE_VERSION 1
 #define PART 20000    /* text bytes per event; escaped it stays below VISE's 32768 */
 #define MOST 1000000  /* a text longer than this is a mistake */
@@ -47,7 +49,7 @@ typedef void (*fn_send)(const unsigned char *text, size_t len);
 typedef size_t (*fn_read)(unsigned int what, unsigned int *seen, unsigned char *out, size_t room);
 
 static const vise_host_api_v1 *g_host;
-static vise_handle_t g_tick, g_sub, g_sub_move;
+static vise_handle_t g_tick, g_sub, g_sub_move, g_sub_pics, g_sub_pointer;
 static fn_send g_send;
 static fn_read g_read;
 static int g_wrong;          /* vi_body is there, but its interface is another one */
@@ -194,7 +196,7 @@ static struct {
     LONG64 pulled, up_since[3];
     unsigned char key[256];         /* 1: down, 2: pressed since it was last told */
 } g_in;                             /* only what was kept from the game */
-static struct counts { int moves, clicks, wheel, keys, pads; DWORD deaf; } g_count; /* since the menu came, for the log */
+static struct counts { int moves, clicks, wheel, keys, pads, polled, held, arrow; DWORD deaf; } g_count; /* since the menu came, for the log */
 static char g_told[900];
 static unsigned char g_before[256]; /* down since before the menu came: nothing to the menu until it is let go */
 static ULONGLONG g_new[256];         /* when its last press was noticed */
@@ -269,6 +271,56 @@ static void look_at_mouse(void)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+/* Where the arrow is held in place, or the game's window hears of no buttons: the raw reports and a look at the buttons. */
+static void look_beside(void)
+{
+    static int far_x, far_y, was, raw_before, wheel;
+    static int told_click, told_wheel; /* messages do come here: they are enough */
+    static ULONGLONG moved, down_at[3], wheel_at;
+    static int moves;
+    ULONGLONG now = GetTickCount64();
+    HWND w = input_window();
+    RECT c;
+    int dx, dy, dw, count, i;
+    gate_raw_mouse(&dx, &dy, &dw, &count);
+    if (!w || !GetClientRect(w, &c) || c.right <= 0 || c.bottom <= 0) { far_x = far_y = wheel = 0; was = ~0; moved = now; raw_before = count; return; }
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_count.moves != moves) { moves = g_count.moves; moved = now; far_x = far_y = 0; }
+    if (count != raw_before) { g_count.held += count - raw_before; raw_before = count; }
+    far_x += abs(dx); far_y += abs(dy);
+    if (now - moved > 250 && far_x + far_y > 20 && g_in.placed && (dx || dy)
+        && g_in.last.x > 3 && g_in.last.y > 3 && g_in.last.x < c.right - 4 && g_in.last.y < c.bottom - 4) { /* at an edge it can not go on */
+        g_in.x += (double)dx / c.right; g_in.y += (double)dy / c.bottom;
+        g_in.dx += (double)dx / c.right; g_in.dy += (double)dy / c.bottom;
+        if (g_in.x < 0) g_in.x = 0;
+        if (g_in.x > 1) g_in.x = 1;
+        if (g_in.y < 0) g_in.y = 0;
+        if (g_in.y > 1) g_in.y = 1;
+        g_in.moved = 1;
+        g_count.polled++;
+    }
+    if (g_count.clicks) told_click = 1;
+    if (g_count.wheel) told_wheel = 1;
+    /* A press that no message told of for a moment. */
+    for (i = 0; i < 3; i++) {
+        static const int key[3] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON };
+        int down = is_down(i < 2 && GetSystemMetrics(SM_SWAPBUTTON) ? key[1 - i] : key[i]), bit = 1 << i;
+        if (down && !(was & bit) && !(g_in.buttons & bit)) down_at[i] = now;
+        was = down ? was | bit : was & ~bit;
+        if (told_click) down_at[i] = 0;
+        if (down_at[i] && now - down_at[i] > 120) {
+            down_at[i] = 0;
+            g_in.tapped |= bit;
+            if (down) { g_in.buttons |= bit; g_in.up_since[i] = (LONG64)now; }
+            g_count.polled++;
+        }
+    }
+    if (told_wheel) wheel = 0;
+    else if (dw) { if (!wheel) wheel_at = now; wheel += dw; }
+    if (wheel && now - wheel_at > 120) { g_in.wheel += wheel; wheel = 0; g_count.polled++; }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
 /* Asks for every key. The menu gets them, and nobody else does (gate.c). With Ctrl, Alt or Windows held down a key is
  * not for the menu. Mouse buttons come as messages. */
 static void look_at_keys(void)
@@ -299,11 +351,67 @@ static void look_at_keys(void)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+/* The menu's arrow as Windows' own pointer --------------------------------------
+ * The script says whether the mouse is in use, the window's own thread shows it, and the script draws the arrow itself
+ * where Windows does not show this one. */
+static volatile LONG g_point;       /* the script wants it */
+static HCURSOR volatile g_pointer;
+static volatile LONG g_point_up, g_point_seen;
+
+/* In the thread of the game's window. */
+static void show_pointer(void)
+{
+    static int raised;
+    static ULONGLONG looked;
+    if (g_point && g_pointer && input_window()) {
+        ULONGLONG now = GetTickCount64();
+        if (!g_point_up || GetCursor() != g_pointer) gate_pointer(g_pointer);
+        if (!g_point_up || now - looked > 100) {
+            CURSORINFO info = { sizeof info, 0, NULL, { 0, 0 } };
+            looked = now;
+            /* The game counted it down to hide it; what is added here is taken off again. */
+            if (!GetCursorInfo(&info) || !(info.flags & CURSOR_SHOWING)) {
+                int count = -1;
+                while (count < 0 && raised < 32) { count = ShowCursor(TRUE); raised++; }
+            }
+        }
+        InterlockedExchange(&g_point_up, 1);
+    } else if (g_point_up) {
+        for (; raised > 0; raised--) ShowCursor(FALSE);
+        gate_pointer(NULL);
+        InterlockedExchange(&g_point_up, 0);
+    }
+}
+
+/* In the input thread: has it shown or taken away, and sees whether it is there. */
+static void look_at_pointer(HWND w)
+{
+    static HWND last;
+    static int high;
+    static ULONGLONG posted;
+    ULONGLONG now = GetTickCount64();
+    CURSORINFO info = { sizeof info, 0, NULL, { 0, 0 } };
+    RECT c;
+    if (w) last = w;
+    if (g_point && w && GetClientRect(w, &c) && c.bottom > 0 && c.bottom != high) {
+        high = c.bottom;            /* the old one may be on the screen: it stays */
+        InterlockedExchangePointer((void *volatile *)&g_pointer, pointer_make(high));
+        if (!g_pointer) logf_(VISE_LOG_WARN, "racemenu: no pointer of Windows, the menu draws its own");
+    }
+    InterlockedExchange(&g_point_seen, g_point_up && GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) && info.hCursor == g_pointer);
+    if (g_point_seen) g_count.arrow = 1;
+    if (last && now - posted > 50 && ((g_point && g_pointer && w) ? !g_point_seen : g_point_up)) {
+        posted = now;
+        PostMessageW(last, WM_NULL, 0, 0); /* wakes show_pointer */
+    }
+}
+
 /* Buttons and wheel, as the game's window is about to get them: the menu's are taken out. */
 static LRESULT CALLBACK on_message(int code, WPARAM removed, LPARAM lp)
 {
     MSG *m = (MSG *)lp;
     int bit = 0, down = 0, keep = 0;
+    if (code == HC_ACTION) show_pointer();
     if (code == HC_ACTION && removed == PM_REMOVE && m->message >= WM_KEYFIRST && m->message <= WM_KEYLAST) {
         unsigned int vk = (unsigned int)m->wParam & 0xFF;
         if (m->message == WM_KEYUP || m->message == WM_SYSKEYUP) { /* the game hears of it only if it heard of the press */
@@ -397,10 +505,12 @@ static DWORD WINAPI input_thread(void *self)
             g_count.deaf = messages ? 0 : GetLastError();
         }
         look_at_mouse();
+        look_beside();
         look_at_keys();
+        look_at_pointer(w);
         if (g_open) end = 0;
         else if (!end) end = GetTickCount64() + 3000;
-        if (end && !g_shut && (!holding() || GetTickCount64() > end)) break;
+        if (end && !g_shut && ((!holding() && !g_point_up) || GetTickCount64() > end)) break;
     }
     for (int i = 0; i < 256; i++) { g_key_shut[i] = 0; g_ate[i] = 0; }
     gate_me(0, 0);
@@ -475,17 +585,18 @@ static void tell_input(void)
     if (have) held = 1;
     for (i = 0; i < 256; i++) {
         held |= g_in.key[i];
-        if (g_in.key[i] && n < (int)sizeof out - 10) n += sprintf(out + n, "%d ", i);
+        if (g_in.key[i] && n < (int)sizeof out - 20) n += sprintf(out + n, "%d ", i);
         g_in.key[i] &= 1;
     }
     g_in.moved = g_in.tapped = g_in.wheel = 0;
     g_in.dx = g_in.dy = 0;
     ReleaseSRWLockExclusive(&g_lock);
-    memcpy(out + n, "\"}", 3);
+    n += sprintf(out + n, "\",\"c\":%d}", (int)g_point_seen);
     if (!news && (g_told[0] ? strcmp(out, g_told) == 0 : !held)) return;
     memcpy(g_told, out, sizeof g_told);
-    vise_str_view_t name = { "racemenu.input", 14 }, payload = { out, (size_t)n + 2 };
-    g_host->emit_event(g_host->ctx, name, payload, VISE_EVENT_EMIT_DEFERRED);
+    vise_str_view_t name = { "racemenu.input", 14 }, payload = { out, (size_t)n };
+    /* At once: this plugin ticks before the scripts do, so they have it one picture earlier. */
+    g_host->emit_event(g_host->ctx, name, payload, VISE_EVENT_EMIT_NONE);
 }
 
 static void tick_input(void)
@@ -509,10 +620,30 @@ static void set_open(int open)
     g_pad_ok = g_pad_was = 0;
     g_pad_before = ~0;
     if (open) memset(&g_count, 0, offsetof(struct counts, deaf));
-    else logf_(VISE_LOG_INFO, "racemenu: input: %d moves, %d clicks, %d wheel, %d keys, %d controller presses%s; button hook %lu",
-               g_count.moves, g_count.clicks, g_count.wheel, g_count.keys, g_count.pads,
+    else logf_(VISE_LOG_INFO, "racemenu: input: %d moves, %d clicks, %d wheel, %d keys, %d controller presses, %d raw reports, %d ways round, pointer of %s%s; button hook %lu",
+               g_count.moves, g_count.clicks, g_count.wheel, g_count.keys, g_count.pads, g_count.held, g_count.polled, g_count.arrow ? "Windows" : "the menu",
                g_in.pulls >= 3 ? ", the game holds the mouse in the middle" : "", g_count.deaf);
+    InterlockedExchange(&g_point, 0);
     InterlockedExchange(&g_open, open);
+}
+
+/* A text as events, in parts where it is long. */
+static int send_parts(vise_str_view_t name, unsigned int number, const unsigned char *text, size_t len, unsigned int how)
+{
+    unsigned int parts = 0, part = 0;
+    size_t at;
+    char *json = (char *)malloc(PART * 6 + 100);
+    if (!json) return 0;
+    for (at = 0; at < len; at = rm_part_end(text, len, at)) parts++;
+    for (at = 0; at < len;) {
+        size_t end = rm_part_end(text, len, at);
+        vise_str_view_t payload = { json, rm_payload(json, number, ++part, parts, text + at, end - at) };
+        vise_status_t st = g_host->emit_event(g_host->ctx, name, payload, how);
+        if (st != VISE_OK) logf_(VISE_LOG_WARN, "racemenu: a part of %u bytes was not taken, status %d", (unsigned)payload.len, (int)st);
+        at = end;
+    }
+    free(json);
+    return 1;
 }
 
 static void carry(unsigned int what)
@@ -529,23 +660,11 @@ static void carry(unsigned int what)
         len = g_read(what, &seen, g_buf, g_room);
         if (len == 0 || len > g_room) return;
     }
-    unsigned int parts = 0, part = 0;
-    size_t at;
-    for (at = 0; at < len; at = rm_part_end(g_buf, len, at)) parts++;
-    char *json = (char *)malloc(PART * 6 + 100);
-    if (!json) return;
     vise_str_view_t name = { "racemenu.state", 14 };
     if (what == 1) { name.data = "racemenu.list"; name.len = 13; }
     if (what == 2) { name.data = "racemenu.look"; name.len = 13; }
-    for (at = 0; at < len;) {
-        size_t end = rm_part_end(g_buf, len, at);
-        vise_str_view_t payload = { json, rm_payload(json, seen, ++part, parts, g_buf + at, end - at) };
-        vise_status_t st = g_host->emit_event(g_host->ctx, name, payload, VISE_EVENT_EMIT_DEFERRED);
-        if (st != VISE_OK) logf_(VISE_LOG_WARN, "racemenu: a part of %u bytes was not taken, status %d", (unsigned)payload.len, (int)st);
-        at = end;
-    }
-    free(json);
-    g_seen[what] = seen;
+    g_seen[what] = seen;            /* before it is told: the script may answer at once */
+    if (!send_parts(name, seen, g_buf, len, what == 0 ? VISE_EVENT_EMIT_NONE : VISE_EVENT_EMIT_DEFERRED)) return;
     if (what == 2) her_look((const char *)g_buf, len);
     if (what == 0) set_open(len > 6 && memcmp(g_buf, "open\t1", 6) == 0);
 }
@@ -582,12 +701,39 @@ static void VISE_CALL on_move(void *user, vise_str_view_t name, vise_str_view_t 
     int n = payload.data ? rm_parse_cmd(payload.data, payload.len, g_move, sizeof g_move - 1) : -1;
     g_move[n > 0 && g_open ? n : 0] = 0;
 }
+static void VISE_CALL on_pointer(void *user, vise_str_view_t name, vise_str_view_t payload)
+{
+    char line[8];
+    (void)user; (void)name;
+    int n = payload.data ? rm_parse_cmd(payload.data, payload.len, line, sizeof line) : -1;
+    InterlockedExchange(&g_point, n == 1 && line[0] == '1');
+}
 static void her_log(const char *t) { logf_(VISE_LOG_INFO, "racemenu: %s", t); }
 static void tell_player(const char *t) /* plain words only */
 {
     char json[300];
     vise_str_view_t name = { "racemenu.said", 13 }, p = { json, (size_t)snprintf(json, sizeof json, "{\"t\":\"%s\"}", t) };
     g_host->emit_event(g_host->ctx, name, p, VISE_EVENT_EMIT_DEFERRED);
+}
+
+static void VISE_CALL on_pics(void *user, vise_str_view_t name, vise_str_view_t payload)
+{
+    char line[1024];
+    (void)user; (void)name;
+    int n = payload.data ? rm_parse_cmd(payload.data, payload.len, line, sizeof line - 1) : -1;
+    if (n <= 0) return;
+    line[n] = 0;
+    pics_cmd(line);
+}
+static void tell_pics(void)
+{
+    static unsigned int number;
+    vise_str_view_t name = { "racemenu.pics", 13 };
+    char *text;
+    while ((text = pics_answer()) != NULL) {
+        send_parts(name, ++number, (const unsigned char *)text, strlen(text), VISE_EVENT_EMIT_DEFERRED);
+        free(text);
+    }
 }
 
 static void VISE_CALL on_tick(void *user, double dt)
@@ -604,6 +750,7 @@ static void VISE_CALL on_tick(void *user, double dt)
     carry(0);
     carry(1);
     carry(2);
+    tell_pics();
     tick_input();
     if (g_move[0]) { her_move(g_move); g_move[0] = 0; }
     her_tick(g_open && (LONG64)GetTickCount64() - g_word <= 4000);
@@ -631,6 +778,11 @@ __declspec(dllexport) vise_status_t VISE_CALL vise_plugin_init(const vise_host_a
     if (HAS(invoke_native)) her_bind(host, her_log);
     else logf_(VISE_LOG_WARN, "racemenu: this VISE has no natives: no protection and no moves");
     her_says = tell_player;
+    pics_bind(her_log, input_window);
+    vise_str_view_t ev_pics = { "racemenu.pics.cmd", 17 };
+    host->subscribe_event(host->ctx, ev_pics, on_pics, NULL, &g_sub_pics);
+    vise_str_view_t ev_pointer = { "racemenu.pointer", 16 };
+    host->subscribe_event(host->ctx, ev_pointer, on_pointer, NULL, &g_sub_pointer);
     host->subscribe_event(host->ctx, ev_move, on_move, NULL, &g_sub_move);
     vise_status_t a = host->subscribe_event(host->ctx, ev, on_cmd, NULL, &g_sub);
     vise_status_t b = a == VISE_OK ? host->register_tick(host->ctx, on_tick, NULL, &g_tick) : a;
@@ -649,6 +801,8 @@ __declspec(dllexport) void VISE_CALL vise_plugin_shutdown(const vise_host_api_v1
     if (!g_host || host != g_host) return;
     if (HAS(unsubscribe_event) && vise_handle_valid(g_sub)) host->unsubscribe_event(host->ctx, g_sub);
     if (HAS(unsubscribe_event) && vise_handle_valid(g_sub_move)) host->unsubscribe_event(host->ctx, g_sub_move);
+    if (HAS(unsubscribe_event) && vise_handle_valid(g_sub_pics)) host->unsubscribe_event(host->ctx, g_sub_pics);
+    if (HAS(unsubscribe_event) && vise_handle_valid(g_sub_pointer)) host->unsubscribe_event(host->ctx, g_sub_pointer);
     if (HAS(unregister_tick) && vise_handle_valid(g_tick)) host->unregister_tick(host->ctx, g_tick);
     set_open(0);
     her_tick(0);

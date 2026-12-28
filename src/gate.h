@@ -16,5 +16,10 @@ int gate_install(char *report, int room); /* once; what is not there is left out
 int gate_passes(unsigned int vk);    /* a key the menu leaves alone */
 void gate_me(int which, int on);     /* this thread sees the real state. which: 0 or 1, one thread each */
 int gate_key(int vk);                /* the real key, for a thread that is not one of these */
+/* The way the mouse went and its wheel since the last question, as somebody in this process read them raw; count: how
+ * many reports ever. For when the arrow itself is held in place. */
+void gate_raw_mouse(int *dx, int *dy, int *wheel, int *count);
+/* From the thread of the game's window: this pointer, whatever the game or a mod sets there; NULL: theirs again. */
+void gate_pointer(HCURSOR c);
 int gate_read_pad(pad_t *out);       /* the real controller. 0: none found */
 #endif

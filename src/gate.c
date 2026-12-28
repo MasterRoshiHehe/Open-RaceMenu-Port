@@ -58,6 +58,63 @@ static BOOL WINAPI my_all(PBYTE keys)
 
 int gate_key(int vk) { return ((real_async ? real_async(vk) : GetAsyncKeyState(vk)) & 0x8000) != 0; }
 
+/* The menu's pointer: the game takes the pointer away each time the mouse moves. */
+static HCURSOR (WINAPI *real_pointer)(HCURSOR);
+static HCURSOR volatile pointer, pointer_theirs;
+static volatile DWORD pointer_thread;
+static HCURSOR WINAPI my_pointer(HCURSOR c)
+{
+    if (pointer && GetCurrentThreadId() == pointer_thread) {
+        HCURSOR was = pointer_theirs;
+        pointer_theirs = c;
+        real_pointer(pointer);
+        return was;
+    }
+    return real_pointer(c);
+}
+void gate_pointer(HCURSOR c)
+{
+    if (!real_pointer) return;
+    if (c) {
+        HCURSOR was = real_pointer(c);
+        if (!pointer) pointer_theirs = was;
+        pointer_thread = GetCurrentThreadId();
+        pointer = c;
+    } else if (pointer) {
+        pointer = NULL;
+        real_pointer(pointer_theirs);
+    }
+}
+
+/* What the raw reports say of the mouse, for the menu. Several may read the same report, by its handle. */
+static volatile LONG raw_dx, raw_dy, raw_wheel, raw_count;
+static void note_mouse(const RAWINPUT *r, HRAWINPUT h)
+{
+    static volatile LONG64 seen[4];
+    static volatile LONG at;
+    const RAWMOUSE *m = &r->data.mouse;
+    int i;
+    if (r->header.dwType != RIM_TYPEMOUSE) return;
+    if (h) { /* Windows gives a handle again later, so the time of the message belongs to it */
+        LONG64 who = (LONG64)(ULONG_PTR)h ^ (LONG64)GetMessageTime() << 32;
+        for (i = 0; i < 4; i++) if (seen[i] == who) return;
+        InterlockedExchange64(&seen[InterlockedIncrement(&at) & 3], who);
+    }
+    InterlockedIncrement(&raw_count);
+    if (!(m->usFlags & MOUSE_MOVE_ABSOLUTE)) {
+        InterlockedExchangeAdd(&raw_dx, m->lLastX);
+        InterlockedExchangeAdd(&raw_dy, m->lLastY);
+    }
+    if (m->usButtonFlags & RI_MOUSE_WHEEL) InterlockedExchangeAdd(&raw_wheel, (SHORT)m->usButtonData);
+}
+void gate_raw_mouse(int *dx, int *dy, int *wheel, int *count)
+{
+    *dx = InterlockedExchange(&raw_dx, 0);
+    *dy = InterlockedExchange(&raw_dy, 0);
+    *wheel = InterlockedExchange(&raw_wheel, 0);
+    *count = raw_count;
+}
+
 /* Presses become releases, the way becomes none. Releases stay, so nothing hangs. */
 static void quiet(RAWINPUT *r)
 {
@@ -76,7 +133,10 @@ static void quiet(RAWINPUT *r)
 static UINT WINAPI my_raw(HRAWINPUT h, UINT what, LPVOID out, PUINT size, UINT header)
 {
     UINT n = real_raw(h, what, out, size, header);
-    if (g_shut && what == RID_INPUT && out && n != (UINT)-1 && n >= sizeof(RAWINPUTHEADER) + sizeof(RAWKEYBOARD)) quiet((RAWINPUT *)out);
+    if (g_shut && what == RID_INPUT && out && n != (UINT)-1 && n >= sizeof(RAWINPUTHEADER) + sizeof(RAWKEYBOARD)) {
+        note_mouse((RAWINPUT *)out, h);
+        quiet((RAWINPUT *)out);
+    }
     return n;
 }
 static UINT WINAPI my_raws(PRAWINPUT out, PUINT size, UINT header)
@@ -85,6 +145,7 @@ static UINT WINAPI my_raws(PRAWINPUT out, PUINT size, UINT header)
     RAWINPUT *r = out;
     if (g_shut && out && n != (UINT)-1)
         for (i = 0; i < n; i++) {
+            note_mouse(r, NULL);
             quiet(r);
             r = (RAWINPUT *)(((ULONG_PTR)r + r->header.dwSize + 7) & ~(ULONG_PTR)7);
         }
@@ -191,6 +252,7 @@ int gate_install(char *report, int room)
     HOOK(user, "GetKeyboardState", my_all, real_all);
     HOOK(user, "GetRawInputData", my_raw, real_raw);
     HOOK(user, "GetRawInputBuffer", my_raws, real_raws);
+    HOOK(user, "SetCursor", my_pointer, real_pointer);
     HOOK(sdl, "SDL_GetGamepadButton", my_gp_button, real_gp_button);
     HOOK(sdl, "SDL_GetGamepadAxis", my_gp_axis, real_gp_axis);
     HOOK(sdl, "SDL_GetJoystickButton", my_joy_button, real_joy_button);

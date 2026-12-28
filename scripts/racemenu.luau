@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.5.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.6.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
 -- work in it at any time, whatever the game itself is played with. The sliders are vi_body.asi's (the CBBE body mod);
@@ -16,7 +16,10 @@ local SETTINGS = {
 	invert_turn = false,
 	-- How fast a dragged mouse turns the camera, and how fast its pointer goes.
 	mouse_turn = 1.0,
+	-- At 1 the arrow is Windows' own pointer and goes as fast as on the desktop; at another speed the menu draws it.
 	mouse_speed = 1.0,
+	-- Making the pictures of the lists: a bigger number waits longer for each one, for when they show the one before.
+	picture_wait = 1.0,
 }
 
 -- What the camera shows. at: the point it follows; up: metres above it; far: distance; fov: degrees from
@@ -36,9 +39,10 @@ local SHOTS: { [string]: Shot } = {
 }
 local SHOT_ROUND = { "face", "upper", "hips", "body", "feet" } -- R3 goes through these
 
--- Light on the character: strength per step of L3.
-local LIGHTS = { 0, 130, 300 }
-local LIGHT_NAMES = { "Light off", "Soft light", "Bright light" }
+-- The light at the camera, which shines the way you look: strength per step of L3, for LIGHT_FAR metres away.
+local LIGHTS = { 0, 130, 300, 700 }
+local LIGHT_NAMES = { "Off", "Soft", "Bright", "Very bright" }
+local LIGHT_FAR = 1.7
 
 local PI = math.pi
 
@@ -65,6 +69,10 @@ end
 
 local function send(line: string)
 	vise.events.emit("racemenu.cmd", { c = line })
+end
+
+local function pics_send(line: string)
+	vise.events.emit("racemenu.pics.cmd", { c = line })
 end
 
 local function clamp(v: number, lo: number, hi: number): number
@@ -141,13 +149,18 @@ local MOVES: { { string } } = {
 	{ "Stretch the arms", "0xD9FB3C93" },
 }
 local MOVE_ROW = "move"
+local LIGHT_ROW = "light"
+local OWN_ROWS = { -- in the order they are put in, each above the last
+	{ id = MOVE_ROW, name = "Animation", kind = "m", words = "body preview animation dance dancing walk walking run running stretch" },
+	{ id = LIGHT_ROW, name = "Light", kind = "l", words = "body preview light lamp dark night bright camera" },
+}
 
--- The menu's own row, which vi_body does not know: under the clothes in Body, and where a search asks for it.
-local function add_move_row(to: { Row }, now: { [string]: string })
+-- The menu's own rows, which vi_body does not know: under the clothes in Body, and where a search asks for them.
+local function add_own_row(own: any, to: { Row }, now: { [string]: string })
 	local at, tab = 0, 0
 	if (now.find or "") ~= "" then
 		for w in string.gmatch(string.lower(now.find), "%S+") do
-			if not string.find("body preview animation dance dancing walk walking run running stretch", w, 1, true) then
+			if not string.find(own.words, w, 1, true) then
 				return
 			end
 		end
@@ -161,7 +174,7 @@ local function add_move_row(to: { Row }, now: { [string]: string })
 			return
 		end
 	end
-	table.insert(to, at + 1, { id = MOVE_ROW, tab = tab, heading = "Preview", name = "Animation", value = "", kind = "m", flags = "",
+	table.insert(to, at + 1, { id = own.id, tab = tab, heading = "Preview", name = own.name, value = "", kind = own.kind, flags = "",
 		at = 0, min = 0, max = 0, base = 0, was = 0 })
 end
 
@@ -188,7 +201,9 @@ local function read_state(text: string)
 			new_kv[f[1]] = f[2]
 		end
 	end
-	add_move_row(new_rows, new_kv)
+	for _, own in ipairs(OWN_ROWS) do
+		add_own_row(own, new_rows, new_kv)
+	end
 	kv, rows = new_kv, new_rows
 	tabs = if kv.tabs then string.split(kv.tabs, "|") else tabs
 	items = {}
@@ -210,8 +225,16 @@ end
 type Option = { label: string, run: () -> (), now: string? }
 type Dialog = { title: string, text: string, options: { Option }, sel: number, back: () -> () }
 type Picker = { id: string, name: string, numbers: { number }, names: { string }, sel: number, on: number, start: number, rest: number,
-	put: ((number) -> ())? } -- nil: vi_body does it
-type Keys = { title: string, text: string, row: number, col: number, shift: boolean, live: boolean,
+	put: ((number) -> ())?, -- nil: vi_body does it
+	key: string, -- where its pictures are kept, "" for a list that gets none
+	marks: { string }, -- the name of each line's picture
+	pics: { [string]: Pic }, have: number, asked: number, -- asked: until when to wait for them before drawing
+	find: string, show: { number } } -- the lines that the search leaves
+type Pic = { file: string, col: number, row: number, cols: number, rows: number }
+-- Pictures being made: vi_body puts on one line after the other, racemenu.asi takes the picture.
+type Make = { list: { number }, i: number, t: number, step: string, settle: number, shot: string, high: number, least: number, most: number,
+	made: number, missed: number, row: number, began: number, reply: string }
+type Keys = { title: string, text: string, row: number, col: number, shift: boolean, live: boolean, change: ((string) -> ())?,
 	done: (string) -> (), back: () -> () }
 
 local ui = {
@@ -225,6 +248,7 @@ local ui = {
 	check = 0.0,
 	dialog = nil :: Dialog?,
 	pick = nil :: Picker?,
+	make = nil :: Make?,
 	keys = nil :: Keys?,
 	want_list = "",
 	toast = "",
@@ -312,6 +336,8 @@ local mouse = {
 	keys = {} :: { [number]: boolean },
 	new_keys = {} :: { [number]: boolean }, -- pressed since the last tick
 	asked = nil :: string?, -- the button whose hint was clicked
+	real = false, -- Windows shows the arrow, so it is not drawn
+	asked_real = false, -- racemenu.asi was asked for that
 }
 
 local function key_down(k: number): boolean
@@ -378,7 +404,17 @@ vise.events.on("racemenu.input", function(payload: any)
 		mouse.px, mouse.py = x, y
 		ui.mouse, ui.pad = true, false
 	end
+	mouse.real = payload.c == 1
 end)
+
+-- Windows' own pointer, in the menu's shape, is as quick as the mouse; what is drawn here is as late as the picture.
+local function ask_pointer()
+	local want = ui.open and ui.mouse and ui.make == nil and SETTINGS.mouse_speed == 1
+	if want ~= mouse.asked_real then
+		mouse.asked_real = want
+		vise.events.emit("racemenu.pointer", { c = if want then "1" else "0" })
+	end
+end
 
 local held: { [string]: number } = {} -- seconds since the press; below 0: was down before this page came up
 
@@ -651,9 +687,12 @@ local function run_scene(dt: number)
 		return
 	end
 	-- The right stick turns and zooms; with L1 held it moves up and down.
+	local make = ui.make
 	local rx, ry = pad_axis("RX"), pad_axis("RY")
 	local l1 = pad_down("LB")
-	if ui.keys == nil then
+	if make then
+		rx, ry = 0, 0 -- every picture from the same place
+	elseif ui.keys == nil then
 		local function key(plus: number, minus: number): number
 			return (if key_down(plus) then 1 else 0) - (if key_down(minus) then 1 else 0)
 		end
@@ -682,6 +721,9 @@ local function run_scene(dt: number)
 	if ui.shot then
 		name, behind = ui.shot, scene.turned
 	end
+	if make then
+		name, behind = make.shot, false
+	end
 	if name ~= scene.shown then
 		scene.shown = name
 		scene.lift = 0
@@ -692,6 +734,9 @@ local function run_scene(dt: number)
 		scene.yaw = if behind then PI - 0.35 else 0.35
 	end
 
+	if make then
+		scene.yaw, scene.zoom, scene.lift = 0.3, 1, 0
+	end
 	local shot = SHOTS[name]
 	local x, y, z = anchor(shot.at)
 	if x == nil then
@@ -754,11 +799,11 @@ local function run_scene(dt: number)
 		call("CAMERA::SET_CAM_FOV", "i32,f32->", scene.cam, n.fov)
 	end
 
-	local strength = LIGHTS[ui.light] or 0
+	local strength = LIGHTS[if make then math.max(2, ui.light) else ui.light] or 0
 	if strength > 0 then
-		local d = math.min(n.far, 1.7)
-		call("0xF206D80B2D261FB3", "v3,i32,i32,i32,f32,f32->",
-			n.x + fx * d - sx * 0.6, n.y + fy * d - sy * 0.6, n.z + 0.55, 255, 244, 232, 7, strength)
+		-- Just above the camera. It gets weaker with the square of the way, so it is as much stronger further away.
+		local k = clamp(n.far / LIGHT_FAR, 0.6, 3)
+		call("0xF206D80B2D261FB3", "v3,i32,i32,i32,f32,f32->", cx, cy, cz + 0.15, 255, 244, 232, n.far + 5.3, strength * k * k)
 	end
 end
 
@@ -800,12 +845,12 @@ local function on_open()
 	ui.open = true
 	ui.asked = 0
 	ui.toast_until = 0
-	ui.dialog, ui.pick, ui.keys = nil, nil, nil
+	ui.dialog, ui.pick, ui.keys, ui.make = nil, nil, nil, nil
 	ui.tab = tonumber(kv.tab or "") or 0
 	ui.focus, ui.scroll, ui.shot, ui.check, ui.want_list = "", 0, nil, 0, ""
 	ui.mouse, ui.loose = false, false
 	mouse.down, mouse.was, mouse.wheel, mouse.keys, mouse.new_keys = 0, 0, 0, {}, {}
-	mouse.turning, mouse.asked = false, nil
+	mouse.turning, mouse.asked, mouse.real, mouse.asked_real = false, nil, false, false
 	pad.on, pad.buttons, pad.new, pad.axes = false, 0, 0, {}
 	ui.move = 1
 	fresh_buttons()
@@ -819,6 +864,10 @@ local function on_close()
 		return
 	end
 	ui.open = false
+	if ui.make then
+		ui.make = nil
+		pcall(pics_send, "end")
+	end
 	ui.dialog, ui.pick, ui.keys = nil, nil, nil
 	ui.block_until = vise.time.clock() + 0.5
 	pad.on = false
@@ -867,6 +916,9 @@ vise.events.on("racemenu.state", function(payload: any)
 		if not ui.open then
 			on_open()
 		elseif number ~= ui.notice then
+			if ui.make then
+				ui.make.step = "stop" -- the body mod does not do it, and says why
+			end
 			say(note or "")
 		end
 	else
@@ -906,19 +958,45 @@ vise.events.on("racemenu.look", function(payload: any)
 	look = new
 end)
 
+local function new_picker(id: string, name: string): Picker
+	return { id = id, name = name, numbers = {}, names = {}, sel = 1, on = 1, start = 1, rest = 0,
+		key = "", marks = {}, pics = {}, have = 0, asked = 0, find = "", show = {} }
+end
+
+-- Leaves the lines that have every word of the text.
+local function search_in(p: Picker, text: string)
+	p.find, p.show = text, {}
+	local words = string.split(string.lower(text), " ")
+	for i, name in ipairs(p.names) do
+		local low, all = string.lower(name), true
+		for _, w in ipairs(words) do
+			all = all and string.find(low, w, 1, true) ~= nil
+		end
+		if all then
+			table.insert(p.show, i)
+		end
+	end
+	if #p.show > 0 and table.find(p.show, p.sel) == nil then
+		p.sel = p.show[1]
+	end
+	p.rest = 0
+	ui.loose = false
+end
+
 vise.events.on("racemenu.list", function(payload: any)
 	local text = whole("list", payload)
 	if text == nil or text == "" or not ui.open then
 		return
 	end
-	local id, current = string.match(text, "^([^\t\n]+)\t(%d+)")
+	local id, current, key = string.match(text, "^([^\t\n]+)\t(%d+)\t?([^\n]*)")
 	local r = chosen()
 	if id == nil or id ~= ui.want_list or r == nil or r.id ~= id then
 		return
 	end
 	ui.want_list = ""
-	local p: Picker = { id = id, name = r.name, numbers = {}, names = {}, sel = 1, on = 1, start = 1, rest = 0 }
-	local first = true
+	local p = new_picker(id, r.name)
+	p.key = key or ""
+	local first, twice = true, {} :: { [string]: number }
 	for line in string.gmatch(text, "[^\n]+") do
 		if first then
 			first = false
@@ -927,6 +1005,14 @@ vise.events.on("racemenu.list", function(payload: any)
 			if n then
 				table.insert(p.numbers, tonumber(n) :: number)
 				table.insert(p.names, name or "")
+				-- A body preset is listed with the places it is used in; its picture does not depend on them.
+				local mark = name or ""
+				if string.find(p.key, "%.PresetCycle$") then
+					mark = string.gsub(mark, " %([^()]*%)$", "")
+				end
+				local times = (twice[mark] or 0) + 1
+				twice[mark] = times
+				table.insert(p.marks, if times > 1 then mark .. " #" .. times else mark)
 				if n == current then
 					p.sel = #p.names
 				end
@@ -935,12 +1021,56 @@ vise.events.on("racemenu.list", function(payload: any)
 	end
 	if #p.names > 0 then
 		p.on, p.start = p.sel, p.sel
+		search_in(p, "")
+		if p.key ~= "" then
+			p.asked = vise.time.clock() + 0.12
+			pics_send("index\t" .. p.key)
+		end
 		ui.pick = p
 		fresh_buttons()
 	end
 end)
 
+-- What racemenu.asi says about the pictures.
+vise.events.on("racemenu.pics", function(payload: any)
+	local text = whole("pics", payload)
+	if text == nil then
+		return
+	end
+	local p, m = ui.pick, ui.make
+	local f = string.split(string.match(text, "^[^\n]*") or "", "\t")
+	if f[1] == "index" and p and f[2] == p.key then
+		p.pics, p.have, p.asked = {}, 0, 0
+		for line in string.gmatch(text, "[^\n]+") do
+			local q = string.split(line, "\t")
+			if #q == 6 then
+				p.pics[q[1]] = { file = "racemenu/previews/" .. q[2], col = tonumber(q[3]) or 0, row = tonumber(q[4]) or 0,
+					cols = tonumber(q[5]) or 1, rows = tonumber(q[6]) or 1 }
+			end
+		end
+		for _, mark in ipairs(p.marks) do
+			p.have += if p.pics[mark] then 1 else 0
+		end
+		ui.loose = false
+	elseif f[1] == "took" and p and m and f[2] == p.key and f[3] == p.marks[m.list[m.i]] then
+		m.reply = f[4] or ""
+	elseif f[1] == "ended" and p and p.key ~= "" then
+		pics_send("index\t" .. p.key)
+	end
+end)
+
 -- Pages ---------------------------------------------------------------------
+
+-- A search shows what it finds with every letter.
+local function typed(k: Keys, before: string)
+	if k.live and k.text ~= before then
+		if k.change then
+			k.change(k.text)
+		else
+			send("find\t" .. k.text)
+		end
+	end
+end
 
 local KEYBOARD = {
 	{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "0" },
@@ -950,8 +1080,8 @@ local KEYBOARD = {
 	{ "Shift", "Space", "Delete", "Done" },
 }
 
-local function ask_text(title: string, start: string, live: boolean, done: (string) -> (), back: () -> ())
-	ui.keys = { title = title, text = start, row = 2, col = 1, shift = true, live = live, done = done, back = back }
+local function ask_text(title: string, start: string, live: boolean, done: (string) -> (), back: () -> (), change: ((string) -> ())?)
+	ui.keys = { title = title, text = start, row = 2, col = 1, shift = true, live = live, done = done, back = back, change = change }
 	fresh_buttons()
 end
 
@@ -1067,19 +1197,28 @@ local function set_move(n: number)
 end
 
 local function pick_move()
-	local p: Picker = { id = MOVE_ROW, name = "Animation", numbers = {}, names = {}, sel = ui.move, on = ui.move, start = ui.move,
-		rest = 0, put = set_move }
+	local p = new_picker(MOVE_ROW, "Animation")
+	p.sel, p.on, p.start, p.put = ui.move, ui.move, ui.move, set_move
 	for i, m in ipairs(MOVES) do
-		p.numbers[i], p.names[i] = i, m[1]
+		p.numbers[i], p.names[i], p.marks[i] = i, m[1], ""
 	end
+	search_in(p, "")
 	ui.want_list = ""
 	ui.pick = p
 	fresh_buttons()
 end
 
+local function set_light(n: number)
+	ui.light = (n - 1) % #LIGHTS + 1
+	vise.storage.set("racemenu.light", ui.light)
+	log("light " .. LIGHT_NAMES[ui.light])
+end
+
 local function press_row(r: Row)
 	if r.kind == "m" then
 		pick_move()
+	elseif r.kind == "l" then
+		set_light(ui.light + 1)
 	elseif r.kind == "o" then
 		ui.want_list = r.id
 		send("list\t" .. r.id)
@@ -1113,6 +1252,9 @@ end
 local function step_row(r: Row, dir: number, size: number)
 	if r.kind == "m" then
 		set_move((ui.move - 1 + dir) % #MOVES + 1)
+		return
+	elseif r.kind == "l" then
+		set_light(ui.light + dir)
 		return
 	end
 	send("step\t" .. r.id .. "\t" .. dir .. "\t" .. size)
@@ -1154,6 +1296,8 @@ local function list_page(dt: number)
 		press_row(r)
 	elseif hits.reset and r and r.kind == "m" then
 		set_move(1)
+	elseif hits.reset and r and r.kind == "l" then
+		set_light(1)
 	elseif hits.reset and r and r.kind ~= "a" then
 		send("reset\t" .. r.id)
 	elseif hits.undo then
@@ -1173,18 +1317,174 @@ local function list_page(dt: number)
 	end
 end
 
+-- Making pictures ------------------------------------------------------------
+
+-- How high the picture is on the screen, in units of the menu, for what the camera shows; it is 5 to 6 wide to high.
+local HIGH: { [string]: number } = { face = 640, eyes = 520, mouth = 480, hands = 700 }
+
+local function make_pictures(p: Picker, list: { number })
+	local r = chosen()
+	if #list == 0 or r == nil then
+		return
+	end
+	if kv.bare == nil or (kv.bare ~= "" and kv.bare ~= "OFF") then
+		say("Put the clothes on first.")
+		return
+	end
+	local shot = shot_for(r)
+	local high = HIGH[shot] or 900
+	if shot == "face" and string.find(string.lower(r.name), "hair", 1, true) then
+		high = 780
+	end
+	local slow = string.find(p.key, "%.Char") ~= nil or string.find(p.key, "Preset", 1, true) ~= nil
+	local wait = clamp(SETTINGS.picture_wait, 0.3, 4)
+	ui.make = { list = list, i = 0, t = 0, step = "settle", settle = if ui.move ~= 1 then 2.5 else 1.5, shot = shot, high = high,
+		least = 500 * wait, most = (if slow then 1800 else 900) * wait, made = 0, missed = 0, row = 0, began = vise.time.clock(), reply = "" }
+	set_move(1)
+	log(string.format("making %d pictures of %s", #list, p.key))
+	fresh_buttons()
+end
+
+local function ask_pictures(p: Picker)
+	local missing, all = {}, {}
+	for _, i in ipairs(p.show) do
+		table.insert(all, i)
+		if p.pics[p.marks[i]] == nil then
+			table.insert(missing, i)
+		end
+	end
+	local function time(n: number): string
+		local s = n * 1.3 * clamp(SETTINGS.picture_wait, 0.3, 4)
+		return if s < 50 then "under a minute" else string.format("about %d min", math.ceil(s / 60))
+	end
+	local options: { Option } = {}
+	if #missing > 0 then
+		table.insert(options, { label = if #missing == #all then string.format("Make all %d", #all) else string.format("Make the %d missing", #missing),
+			now = time(#missing), run = function()
+				make_pictures(p, missing)
+			end })
+	end
+	if #missing < #all and #all > 1 then
+		table.insert(options, { label = string.format("Make all %d again", #all), now = time(#all), run = function()
+			make_pictures(p, all)
+		end })
+	end
+	if #p.show > 0 then
+		table.insert(options, { label = "Only the chosen one", now = p.names[p.sel], run = function()
+			make_pictures(p, { p.sel })
+		end })
+	end
+	table.insert(options, { label = "Not now", run = nothing })
+	ask("Pictures", "One after the other is put on and photographed, with the clothes on. Stand in a bright, quiet place. "
+		.. "You can stop at any time: what is done stays, and the character is as before.", options, 1)
+end
+
+local function make_end(m: Make, why: string)
+	ui.make = nil
+	send("tried")
+	pics_send("end")
+	log(string.format("pictures: %d made, %d missed, %.0f s%s", m.made, m.missed, vise.time.clock() - m.began, if why ~= "" then ", " .. why else ""))
+	if m.step ~= "stop" then
+		say(why .. (if why ~= "" then " " else "") .. string.format("%d %s made%s.", m.made, if m.made == 1 then "picture" else "pictures",
+			if m.missed > 0 then string.format(", %d did not work", m.missed) else ""))
+	end
+	fresh_buttons()
+end
+
+local function make_page(p: Picker, m: Make, dt: number)
+	m.t += dt
+	if m.step == "stop" then
+		make_end(m, "")
+		return
+	elseif hits.back then
+		make_end(m, "Stopped.")
+		return
+	end
+	local function on()
+		m.step, m.t, m.reply = "on", 0, ""
+		send("try\t" .. p.id .. "\t" .. p.numbers[m.list[m.i]])
+	end
+	local function next_one()
+		m.i += 1
+		if m.i > #m.list then
+			make_end(m, "")
+		else
+			on()
+		end
+	end
+	local function missed()
+		m.missed += 1
+		m.row += 1
+		if m.row >= 4 then
+			make_end(m, "It does not work here, vise.log says more.")
+		else
+			next_one()
+		end
+	end
+	if m.step == "settle" then
+		if m.t >= m.settle then
+			next_one()
+		end
+	elseif m.step == "on" then
+		local n, busy = string.match(kv.trying or "", "^(%d+) (%d)")
+		if m.t > 0.1 and tonumber(n or "") == p.numbers[m.list[m.i]] and busy == "0" then
+			m.step, m.t = "take", 0
+			-- The camera has the character in the middle of what the panel leaves free, see run_scene.
+			local covered = clamp(660 * (ui.h / 1080) / ui.w, 0, 0.6)
+			local high = m.high / 1080
+			local w = high * 5 / 6 * ui.h / ui.w
+			pics_send(string.format("take\t%s\t%s\t%.5f\t%.5f\t%.5f\t%.5f\t%d\t%d", p.key, p.marks[m.list[m.i]],
+				(1 + covered) / 2 - w / 2, 0.5 - high / 2, w, high, m.least, m.most))
+		elseif m.t > 8 then
+			log("not put on: " .. p.names[m.list[m.i]])
+			missed()
+		end
+	elseif m.step == "take" then
+		if m.reply == "ok" then
+			m.made += 1
+			m.row = 0
+			next_one()
+		elseif m.reply == "front" then
+			m.step, m.t = "away", 0 -- another window is in front: again in a moment
+		elseif m.reply ~= "" or m.t > 12 then
+			missed()
+		end
+	elseif m.step == "away" and m.t > 1 then
+		on()
+	end
+end
+
+local GRID, CELL, CELL_H = 4, 150, 204 -- pictures in a row, and the room for one with its name
+
+local function has_grid(p: Picker): boolean
+	return p.have > 0
+end
+
 local function pick_page(p: Picker, dt: number)
 	bare_button()
-	local n = #p.names
+	local n = #p.show
 	local before = p.sel
-	if pressed("up", 0.085, dt) then
-		p.sel = if p.sel > 1 then p.sel - 1 elseif hits.up then n else 1
-	elseif pressed("down", 0.085, dt) then
-		p.sel = if p.sel < n then p.sel + 1 elseif hits.down then 1 else n
-	elseif pressed("prev", 0.2, dt) or pressed("left", 0.2, dt) then
-		p.sel = math.max(1, p.sel - 10)
-	elseif pressed("next", 0.2, dt) or pressed("right", 0.2, dt) then
-		p.sel = math.min(n, p.sel + 10)
+	local at = table.find(p.show, p.sel) or 1
+	local grid = has_grid(p)
+	local line, page = if grid then GRID else 1, if grid then GRID * 3 else 10
+	if pressed("up", if grid then 0.12 else 0.085, dt) then
+		at = if at > line then at - line elseif hits.up then n else at
+	elseif pressed("down", if grid then 0.12 else 0.085, dt) then
+		-- From the last full row to the end of a shorter one, and from there to the start.
+		at = if at + line <= n then at + line
+			elseif math.ceil(at / line) < math.ceil(n / line) then n
+			elseif hits.down then 1 else at
+	elseif pressed("prev", 0.2, dt) or (not grid and pressed("left", 0.2, dt)) then
+		at -= page
+	elseif pressed("next", 0.2, dt) or (not grid and pressed("right", 0.2, dt)) then
+		at += page
+	elseif grid and pressed("left", 0.1, dt) then
+		at -= 1
+	elseif grid and pressed("right", 0.1, dt) then
+		at += 1
+	end
+	if n > 0 then
+		p.sel = p.show[clamp(at, 1, n)]
 	end
 	p.rest = if p.sel ~= before then 0 else p.rest + dt
 	local function put(i: number)
@@ -1201,13 +1501,25 @@ local function pick_page(p: Picker, dt: number)
 		ui.pick = nil
 		fresh_buttons()
 	end
-	if hits.accept then
+	if hits.accept and n > 0 then
 		put(p.sel)
 		shut()
 	elseif hits.back then
-		put(p.start)
-		shut()
-	elseif p.rest > 0.3 then
+		if p.find ~= "" then
+			search_in(p, "")
+		else
+			put(p.start)
+			shut()
+		end
+	elseif hits.find then
+		ask_text("Search: " .. p.name, p.find, true, nothing, function()
+			search_in(p, "")
+		end, function(text)
+			search_in(p, text)
+		end)
+	elseif hits.reset and p.key ~= "" then
+		ask_pictures(p)
+	elseif p.rest > 0.3 and n > 0 then
 		put(p.sel) -- resting on a line shows it on the character
 	end
 end
@@ -1317,9 +1629,7 @@ local function keys_page(k: Keys, dt: number)
 		k.back()
 		return
 	end
-	if k.live and k.text ~= before then
-		send("find\t" .. k.text)
-	end
+	typed(k, before)
 end
 
 -- The mouse ---------------------------------------------------------------------
@@ -1366,7 +1676,7 @@ local function mouse_tick()
 	local beside = mouse.x > PX + PW + 20 and mouse.y < 1024 and (z == nil or z.click == nil)
 	if new ~= 0 then
 		ui.mouse, ui.pad = true, false
-		if beside and ui.keys == nil and ui.dialog == nil then
+		if beside and ui.keys == nil and ui.dialog == nil and ui.make == nil then
 			mouse.turning = true
 		elseif z and bit(new, 1) then
 			if z.drag then
@@ -1385,7 +1695,7 @@ local function mouse_tick()
 	if z and z.over and (mouse.dx ~= 0 or mouse.dy ~= 0) then
 		z.over()
 	end
-	if mouse.wheel ~= 0 and ui.keys == nil and ui.dialog == nil then
+	if mouse.wheel ~= 0 and ui.keys == nil and ui.dialog == nil and ui.make == nil then
 		local notches = mouse.wheel / 120
 		if ui.mouse and mouse.x > PX + PW + 20 then
 			scene.zoom = clamp(scene.zoom * math.exp(-notches * 0.12), 0.45, 1.9)
@@ -1572,14 +1882,15 @@ local function tick(dt: number)
 		keys_page(ui.keys, dt)
 	elseif ui.dialog then
 		dialog_page(ui.dialog, dt)
+	elseif ui.pick and ui.make then
+		make_page(ui.pick, ui.make, dt)
 	elseif ui.pick then
 		pick_page(ui.pick, dt)
 	end
-	if ui.keys == nil then
+	if ui.keys == nil and ui.make == nil then
 		if hits.light then
-			ui.light = ui.light % #LIGHTS + 1
-			vise.storage.set("racemenu.light", ui.light)
-			say(LIGHT_NAMES[ui.light])
+			set_light(ui.light + 1)
+			say("Light: " .. string.lower(LIGHT_NAMES[ui.light]))
 		end
 		if hits.shot then
 			local at = table.find(SHOT_ROUND, scene.shown) or 0
@@ -1593,6 +1904,7 @@ local function tick(dt: number)
 		send("focus\t" .. id)
 	end
 	run_scene(dt)
+	ask_pointer()
 	mouse_done()
 end
 
@@ -1862,7 +2174,7 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 		end
 	else
 		text(tx, ty, fit(r.name, 24, 262), 24, ink, a, if hot then 1 else 0)
-		local value = fit(if r.kind == "m" then MOVES[ui.move][1] else r.value, 22, 250)
+		local value = fit(if r.kind == "m" then MOVES[ui.move][1] elseif r.kind == "l" then LIGHT_NAMES[ui.light] else r.value, 22, 250)
 		text(x + w - 38, ty + 1, value, 22, mark, a, 0, 2)
 		if hot or near then
 			local left = x + w - 50 - wide(value, 22)
@@ -2050,36 +2362,78 @@ local function draw_list()
 	table.insert(list, { "MENU", "Presets" })
 	table.insert(list, { "RS", "Camera" })
 	table.insert(list, { "R3", "View" })
-	table.insert(list, { "L3", "Light" })
+	table.insert(list, { "L3", "Light: " .. string.lower(LIGHT_NAMES[ui.light]) })
 	table.insert(list, { "B", if find_text ~= "" then "Back" else "Done" })
 	hints(list)
 end
 
+-- One picture of a sheet: the whole sheet is drawn, and what is beside the picture cut off.
+local function draw_pic(q: Pic, x: number, y: number, w: number, h: number)
+	local top, foot = math.max(y, clip_top), math.min(y + h, clip_end)
+	if foot <= top then
+		return
+	end
+	g.push_clip_rect(x * U, top * U, w * U, (foot - top) * U)
+	-- A little larger than its place, so that the edges of its neighbours do not shine in.
+	local bw, bh = w * 1.02, h * 1.02
+	g.draw_image(q.file, (x - w * 0.01 - q.col * bw) * U, (y - h * 0.01 - q.row * bh) * U, bw * q.cols * U, bh * q.rows * U, 1, 1, 1, 1)
+	g.pop_clip_rect()
+end
+
+local function draw_make(p: Picker, m: Make)
+	panel_head(p.name)
+	local y = LIST_Y + 40
+	local i = clamp(m.i, 1, #m.list)
+	text(PX + PW / 2, y, "Making pictures", 28, WHITE, 1, 2, 1)
+	text(PX + PW / 2, y + 48, fit(p.names[m.list[i]], 24, PW - 80), 24, GOLD, 1, 0, 1)
+	rect(PX + 60, y + 100, PW - 120, 6, WHITE, 0.15, 3)
+	rect(PX + 60, y + 100, (PW - 120) * (i - 1) / #m.list, 6, WHITE, 0.9, 3)
+	text(PX + 60, y + 118, string.format("%d / %d", i, #m.list), 20, GREY, 1)
+	if i > 3 then
+		local left = (vise.time.clock() - m.began - m.settle) / (i - 1) * (#m.list - i + 1)
+		text(PX + PW - 60, y + 118, if left < 60 then string.format("%d s left", math.ceil(left)) else string.format("%d min left", math.ceil(left / 60)),
+			20, GREY, 1, 0, 2)
+	end
+	if m.step == "away" then
+		text(PX + PW / 2, y + 170, "It goes on when the game is in front.", 20, GREY, 1, 0, 1)
+	end
+	hints({ { "B", "Stop" } })
+end
+
 local pick_shown: Picker? = nil
 local function draw_pick(p: Picker)
-	panel_head(p.name)
-	local total = #p.names * ROW_H
+	panel_head(if p.find ~= "" then p.name .. ": " .. p.find else p.name)
+	if vise.time.clock() < p.asked then
+		return -- whether there are pictures is known in a moment
+	end
+	local grid = has_grid(p)
+	local across, high = if grid then GRID else 1, if grid then CELL_H else ROW_H
+	local at = table.find(p.show, p.sel) or 1
+	local lines = math.ceil(#p.show / across)
+	local line = math.ceil(at / across)
+	local total = lines * high
 	if pick_shown ~= p then
 		pick_shown = p
 		ui.loose = false
-		pick_scroll = clamp((p.sel - 8) * ROW_H, 0, math.max(0, total - (LIST_END - LIST_Y)))
+		pick_scroll = clamp((line - (if grid then 2 else 8)) * high, 0, math.max(0, total - (LIST_END - LIST_Y)))
 	end
-	pick_scroll = scroll_to(pick_scroll, (p.sel - 1) * ROW_H, ROW_H, total)
+	pick_scroll = scroll_to(pick_scroll, (line - 1) * high, high, total)
+	if #p.show == 0 then
+		text(PX + PW / 2, LIST_Y + 60, "Nothing found", 22, GREY, 1, 0, 1)
+	end
 	g.push_clip_rect(PX * U, LIST_Y * U, PW * U, (LIST_END - LIST_Y) * U)
 	clip_top, clip_end = LIST_Y, LIST_END
-	local first = math.floor(pick_scroll / ROW_H) + 1
-	for i = first, math.min(#p.names, first + math.ceil((LIST_END - LIST_Y) / ROW_H)) do
-		local y = LIST_Y + (i - 1) * ROW_H - pick_scroll
+	local first = math.floor(pick_scroll / high) * across + 1
+	for n = first, math.min(#p.show, first + (math.ceil((LIST_END - LIST_Y) / high) + 1) * across - 1) do
+		local i = p.show[n]
+		local y = LIST_Y + (math.ceil(n / across) - 1) * high - pick_scroll
+		local x = PX + (n - 1) % across * CELL
+		local w = if grid then CELL else PW
 		local hot = i == p.sel
-		if hot then
-			fade(PX, y, PW, ROW_H, WHITE, 0.24, 0.05)
-			rect(PX, y, 3, ROW_H, WHITE, 1)
-		elseif ui.mouse and mouse.x >= PX and mouse.x < PX + PW and mouse.y >= math.max(y, LIST_Y)
-			and mouse.y < math.min(y + ROW_H, LIST_END) then
-			fade(PX, y, PW, ROW_H, WHITE, 0.10, 0.03)
-		end
+		local near = ui.mouse and mouse.x >= x and mouse.x < x + w and mouse.y >= math.max(y, LIST_Y)
+			and mouse.y < math.min(y + high, LIST_END) and ui.keys == nil and ui.dialog == nil
 		-- The first click puts it on, the second one takes it.
-		zone(PX, y, PW, ROW_H, function()
+		zone(x, y, w, high, function()
 			ui.loose = true
 			if p.sel == i then
 				mouse.asked = "accept"
@@ -2087,16 +2441,56 @@ local function draw_pick(p: Picker)
 				p.sel, p.rest = i, 1
 			end
 		end)
-		text(PX + 44, y + 7, fit(p.names[i], 24, PW - 80), 24, if hot then WHITE else { 0.82, 0.82, 0.80 }, 1, if hot then 1 else 0)
-		if i == p.on then
-			rect(PX + 22, y + 17, 8, 8, GOLD, 1, 4)
+		local ink = if hot then WHITE else { 0.82, 0.82, 0.80 }
+		if grid then
+			local pw, ph = CELL - 12, (CELL - 12) * 6 / 5
+			local q = p.pics[p.marks[i]]
+			rect(x + 6, y + 6, pw, ph, WHITE, 0.07)
+			if q then
+				draw_pic(q, x + 6, y + 6, pw, ph)
+			else
+				text(x + CELL / 2, y + 74, "No picture", 16, GREY, 0.7, 0, 1)
+			end
+			if hot or near then
+				g.draw_rect_outline((x + 5) * U, (y + 5) * U, (pw + 2) * U, (ph + 2) * U, WHITE[1], WHITE[2], WHITE[3], if hot then 1 else 0.45, 0,
+					(if hot then 3 else 2) * U)
+			end
+			if i == p.on then
+				rect(x + 12, y + 12, 12, 12, DARK, 0.8, 6)
+				rect(x + 14, y + 14, 8, 8, GOLD, 1, 4)
+			end
+			text(x + CELL / 2, y + 10 + ph, fit(p.names[i], 17, CELL - 10, if hot then 1 else 0), 17, ink, 1, if hot then 1 else 0, 1)
+		else
+			if hot then
+				fade(x, y, w, ROW_H, WHITE, 0.24, 0.05)
+				rect(x, y, 3, ROW_H, WHITE, 1)
+			elseif near then
+				fade(x, y, w, ROW_H, WHITE, 0.10, 0.03)
+			end
+			text(x + 44, y + 7, fit(p.names[i], 24, PW - 80), 24, ink, 1, if hot then 1 else 0)
+			if i == p.on then
+				rect(x + 22, y + 17, 8, 8, GOLD, 1, 4)
+			end
 		end
 	end
 	g.pop_clip_rect()
 	clip_top, clip_end = 0, 1080
 	scroll_bar(pick_scroll, total)
-	text(PX + PW - 22, 938, string.format("%d / %d", p.sel, #p.names), 20, GREY, 1, 0, 2)
-	local list = { { "A", "Take it" }, { "B", "Leave it as it was" }, { "LT", "10 lines", "RT" } }
+	local count = string.format("%d / %d", if #p.show > 0 then at else 0, #p.show)
+	text(PX + PW - 22, 938, count, 20, GREY, 1, 0, 2)
+	if grid and #p.show > 0 then
+		text(PX + 6, 936, fit(p.names[p.sel], 22, PW - 60 - wide(count, 20), 1), 22, WHITE, 1, 1)
+	elseif p.key ~= "" and p.have == 0 then
+		text(PX + 22, 938, "No pictures of these yet.", 20, GOLD, 0.95)
+	end
+	if ui.keys or ui.dialog then
+		return -- they have their own
+	end
+	local list = { { "A", "Take it" }, { "B", if p.find ~= "" then "Show all" else "Leave it as it was" }, { "VIEW", "Search" } }
+	if p.key ~= "" then
+		table.insert(list, { "X", if p.have == 0 then "Make pictures" else "Pictures" })
+	end
+	table.insert(list, { "LT", if grid then "Page" else "10 lines", "RT" })
 	if (kv.bare or "") ~= "" then
 		table.insert(list, bare_hint())
 	end
@@ -2164,8 +2558,8 @@ local function draw_keys(k: Keys)
 			zone(kx, ky, w, 50, function()
 				local before = k.text
 				type_key(k, s)
-				if k.live and k.text ~= before and ui.keys == k then
-					send("find\t" .. k.text)
+				if ui.keys == k then
+					typed(k, before)
 				end
 			end, function()
 				k.row, k.col = r, c
@@ -2208,6 +2602,10 @@ local function draw_menu()
 	zones = {}
 	clip_top, clip_end = 0, 1080
 	fade(0, 0, PX + PW + 20, 1080, DARK, 0.93, 0.86)
+	if ui.pick and ui.make then
+		draw_make(ui.pick, ui.make) -- nothing else: what lies over the character would be in the picture
+		return
+	end
 	fade(PX + PW + 20, 0, 160, 1080, DARK, 0.86, 0)
 	if ui.pick then
 		draw_pick(ui.pick)
@@ -2221,7 +2619,9 @@ local function draw_menu()
 		draw_dialog(ui.dialog)
 	end
 	if ui.mouse then
-		draw_pointer()
+		if not mouse.real then
+			draw_pointer()
+		end
 	end
 end
 
@@ -2256,7 +2656,7 @@ vise.ui.on_hud(function()
 		end
 	end
 	local left = ui.toast_until - vise.time.clock()
-	if left > 0 and not pcall(draw_toast, left) then
+	if left > 0 and ui.make == nil and not pcall(draw_toast, left) then
 		ui.toast_until = 0
 	end
 end)
