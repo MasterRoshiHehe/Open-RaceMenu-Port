@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.6.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.7.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
 -- work in it at any time, whatever the game itself is played with. The sliders are vi_body.asi's (the CBBE body mod);
@@ -229,11 +229,13 @@ type Picker = { id: string, name: string, numbers: { number }, names: { string }
 	key: string, -- where its pictures are kept, "" for a list that gets none
 	marks: { string }, -- the name of each line's picture
 	pics: { [string]: Pic }, have: number, asked: number, -- asked: until when to wait for them before drawing
-	find: string, show: { number } } -- the lines that the search leaves
+	find: string, show: { number }, -- the lines that the search leaves
+	kinds: { string }, kind: { number }, only: number, -- what the lines can be, what each is (0: neither), what is shown (0: all)
+	unfit: { [number]: boolean } } -- found not to fit while the pictures were made
 type Pic = { file: string, col: number, row: number, cols: number, rows: number }
 -- Pictures being made: vi_body puts on one line after the other, racemenu.asi takes the picture.
 type Make = { list: { number }, i: number, t: number, step: string, settle: number, shot: string, high: number, least: number, most: number,
-	made: number, missed: number, row: number, began: number, reply: string }
+	made: number, missed: number, unfit: number, row: number, began: number, reply: string }
 type Keys = { title: string, text: string, row: number, col: number, shift: boolean, live: boolean, change: ((string) -> ())?,
 	done: (string) -> (), back: () -> () }
 
@@ -960,15 +962,16 @@ end)
 
 local function new_picker(id: string, name: string): Picker
 	return { id = id, name = name, numbers = {}, names = {}, sel = 1, on = 1, start = 1, rest = 0,
-		key = "", marks = {}, pics = {}, have = 0, asked = 0, find = "", show = {} }
+		key = "", marks = {}, pics = {}, have = 0, asked = 0, find = "", show = {}, kinds = {}, kind = {}, only = 0, unfit = {} }
 end
 
--- Leaves the lines that have every word of the text.
+-- Leaves the lines that have every word of the text, and are of the chosen kind.
 local function search_in(p: Picker, text: string)
 	p.find, p.show = text, {}
 	local words = string.split(string.lower(text), " ")
 	for i, name in ipairs(p.names) do
-		local low, all = string.lower(name), true
+		local low = string.lower(name .. " " .. (p.kinds[p.kind[i]] or ""))
+		local all = (p.only == 0 or p.kind[i] == p.only) and not p.unfit[i]
 		for _, w in ipairs(words) do
 			all = all and string.find(low, w, 1, true) ~= nil
 		end
@@ -988,7 +991,7 @@ vise.events.on("racemenu.list", function(payload: any)
 	if text == nil or text == "" or not ui.open then
 		return
 	end
-	local id, current, key = string.match(text, "^([^\t\n]+)\t(%d+)\t?([^\n]*)")
+	local id, current, key, kinds = string.match(text, "^([^\t\n]+)\t(%d+)\t?([^\t\n]*)\t?([^\n]*)")
 	local r = chosen()
 	if id == nil or id ~= ui.want_list or r == nil or r.id ~= id then
 		return
@@ -996,13 +999,15 @@ vise.events.on("racemenu.list", function(payload: any)
 	ui.want_list = ""
 	local p = new_picker(id, r.name)
 	p.key = key or ""
+	p.kinds = if (kinds or "") ~= "" then string.split(kinds :: string, "|") else {}
 	local first, twice = true, {} :: { [string]: number }
 	for line in string.gmatch(text, "[^\n]+") do
 		if first then
 			first = false
 		else
-			local n, name = string.match(line, "^(%d+)\t(.*)$")
+			local n, name, kind = string.match(line, "^(%d+)\t([^\t]*)\t?(%d*)$")
 			if n then
+				table.insert(p.kind, tonumber(kind or "") or 0)
 				table.insert(p.numbers, tonumber(n) :: number)
 				table.insert(p.names, name or "")
 				-- A body preset is listed with the places it is used in; its picture does not depend on them.
@@ -1339,11 +1344,13 @@ local function make_pictures(p: Picker, list: { number })
 	local slow = string.find(p.key, "%.Char") ~= nil or string.find(p.key, "Preset", 1, true) ~= nil
 	local wait = clamp(SETTINGS.picture_wait, 0.3, 4)
 	ui.make = { list = list, i = 0, t = 0, step = "settle", settle = if ui.move ~= 1 then 2.5 else 1.5, shot = shot, high = high,
-		least = 500 * wait, most = (if slow then 1800 else 900) * wait, made = 0, missed = 0, row = 0, began = vise.time.clock(), reply = "" }
+		least = 500 * wait, most = (if slow then 1800 else 900) * wait, made = 0, missed = 0, unfit = 0, row = 0, began = vise.time.clock(), reply = "" }
 	set_move(1)
 	log(string.format("making %d pictures of %s", #list, p.key))
 	fresh_buttons()
 end
+
+local PART = 128 -- two full sheets of racemenu.asi
 
 local function ask_pictures(p: Picker)
 	local missing, all = {}, {}
@@ -1358,6 +1365,13 @@ local function ask_pictures(p: Picker)
 		return if s < 50 then "under a minute" else string.format("about %d min", math.ceil(s / 60))
 	end
 	local options: { Option } = {}
+	-- Many at once keep the game busy with loading for long, so the first choice is a part of them.
+	if #missing > PART * 1.5 then
+		local some = table.move(missing, 1, PART, 1, {})
+		table.insert(options, { label = string.format("Make the next %d", PART), now = time(PART), run = function()
+			make_pictures(p, some)
+		end })
+	end
 	if #missing > 0 then
 		table.insert(options, { label = if #missing == #all then string.format("Make all %d", #all) else string.format("Make the %d missing", #missing),
 			now = time(#missing), run = function()
@@ -1383,10 +1397,14 @@ local function make_end(m: Make, why: string)
 	ui.make = nil
 	send("tried")
 	pics_send("end")
-	log(string.format("pictures: %d made, %d missed, %.0f s%s", m.made, m.missed, vise.time.clock() - m.began, if why ~= "" then ", " .. why else ""))
+	log(string.format("pictures: %d made, %d missed, %d do not fit, %.0f s%s", m.made, m.missed, m.unfit, vise.time.clock() - m.began, if why ~= "" then ", " .. why else ""))
 	if m.step ~= "stop" then
-		say(why .. (if why ~= "" then " " else "") .. string.format("%d %s made%s.", m.made, if m.made == 1 then "picture" else "pictures",
-			if m.missed > 0 then string.format(", %d did not work", m.missed) else ""))
+		say(why .. (if why ~= "" then " " else "") .. string.format("%d %s made%s%s.", m.made, if m.made == 1 then "picture" else "pictures",
+			if m.missed > 0 then string.format(", %d did not work", m.missed) else "",
+			if m.unfit > 0 then string.format(", %d do not fit and are left out", m.unfit) else ""))
+	end
+	if m.unfit > 0 and ui.pick then
+		search_in(ui.pick, ui.pick.find)
 	end
 	fresh_buttons()
 end
@@ -1427,7 +1445,12 @@ local function make_page(p: Picker, m: Make, dt: number)
 		end
 	elseif m.step == "on" then
 		local n, busy = string.match(kv.trying or "", "^(%d+) (%d)")
-		if m.t > 0.1 and tonumber(n or "") == p.numbers[m.list[m.i]] and busy == "0" then
+		local there = m.t > 0.1 and tonumber(n or "") == p.numbers[m.list[m.i]]
+		if there and busy == "2" then
+			p.unfit[m.list[m.i]] = true
+			m.unfit += 1
+			next_one()
+		elseif there and busy == "0" then
 			m.step, m.t = "take", 0
 			-- The camera has the character in the middle of what the panel leaves free, see run_scene.
 			local covered = clamp(660 * (ui.h / 1080) / ui.w, 0, 0.6)
@@ -1517,6 +1540,9 @@ local function pick_page(p: Picker, dt: number)
 		end, function(text)
 			search_in(p, text)
 		end)
+	elseif hits.redo and #p.kinds > 0 then
+		p.only = (p.only + 1) % (#p.kinds + 1)
+		search_in(p, p.find)
 	elseif hits.reset and p.key ~= "" then
 		ask_pictures(p)
 	elseif p.rest > 0.3 and n > 0 then
@@ -2402,7 +2428,8 @@ end
 
 local pick_shown: Picker? = nil
 local function draw_pick(p: Picker)
-	panel_head(if p.find ~= "" then p.name .. ": " .. p.find else p.name)
+	local title = if p.only > 0 then p.kinds[p.only] else p.name
+	panel_head(if p.find ~= "" then title .. ": " .. p.find else title)
 	if vise.time.clock() < p.asked then
 		return -- whether there are pictures is known in a moment
 	end
@@ -2491,6 +2518,9 @@ local function draw_pick(p: Picker)
 		table.insert(list, { "X", if p.have == 0 then "Make pictures" else "Pictures" })
 	end
 	table.insert(list, { "LT", if grid then "Page" else "10 lines", "RT" })
+	if #p.kinds > 0 then
+		table.insert(list, { "RB", p.kinds[p.only + 1] or "All" })
+	end
 	if (kv.bare or "") ~= "" then
 		table.insert(list, bare_hint())
 	end
