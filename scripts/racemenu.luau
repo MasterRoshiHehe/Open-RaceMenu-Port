@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.7.1: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.7.2: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
 -- work in it at any time, whatever the game itself is played with. The sliders are vi_body.asi's (the CBBE body mod);
@@ -108,6 +108,7 @@ type Row = {
 	max: number,
 	base: number,
 	was: number,
+	top: boolean?, -- a favourite, listed above the headings
 }
 type Item = { y: number, h: number, heading: string?, row: Row? }
 
@@ -178,6 +179,57 @@ local function add_own_row(own: any, to: { Row }, now: { [string]: string })
 		at = 0, min = 0, max = 0, base = 0, was = 0 })
 end
 
+-- Favourites: in VISE's storage (scripts/.data/racemenu.json), a list of names for each list of the menu. Names, because
+-- numbers change with the mod and with the game.
+local Fav = {
+	kept = {} :: { [string]: { string } },
+	place = "", -- the page that `top` was made for
+	top = {} :: { [string]: boolean }, -- its favourites when it came up; what is marked later moves up the next time
+	MOST = 300, -- in one list
+}
+
+function Fav.list(list: string): { string }
+	local names = Fav.kept[list]
+	if names == nil then
+		names = {}
+		local ok, saved = pcall(vise.storage.get, "racemenu.fav." .. list)
+		if ok and type(saved) == "table" then
+			for _, name in ipairs(saved :: any) do
+				if type(name) == "string" then
+					table.insert(names, name)
+				end
+			end
+		end
+		Fav.kept[list] = names
+	end
+	return names
+end
+
+function Fav.has(list: string, name: string): boolean
+	return table.find(Fav.list(list), name) ~= nil
+end
+
+function Fav.row(r: Row): string
+	return r.heading .. "/" .. r.name
+end
+
+-- The page's favourites above everything else.
+function Fav.first(all: { Row }, now: { [string]: string }): { Row }
+	local place = (now.tab or "") .. "/" .. (now.find or "")
+	if place ~= Fav.place then
+		Fav.place, Fav.top = place, {}
+		for _, name in ipairs(Fav.list("rows")) do
+			Fav.top[name] = true
+		end
+	end
+	local top, rest = {}, {}
+	for _, r in ipairs(all) do
+		r.top = Fav.top[Fav.row(r)] == true
+		table.insert(if r.top then top else rest, r)
+	end
+	return table.move(rest, 1, #rest, #top + 1, top)
+end
+
 local function read_state(text: string)
 	local new_kv: { [string]: string } = {}
 	local new_rows: { Row } = {}
@@ -204,13 +256,14 @@ local function read_state(text: string)
 	for _, own in ipairs(OWN_ROWS) do
 		add_own_row(own, new_rows, new_kv)
 	end
-	kv, rows = new_kv, new_rows
+	kv, rows = new_kv, Fav.first(new_rows, new_kv)
 	tabs = if kv.tabs then string.split(kv.tabs, "|") else tabs
 	items = {}
 	local y, last = 0, ""
 	for _, r in ipairs(rows) do
-		if r.heading ~= last then
-			last = r.heading
+		local heading = if r.top then "Favourites" else r.heading
+		if heading ~= last then
+			last = heading
 			table.insert(items, { y = y, h = HEAD_H, heading = last })
 			y += HEAD_H
 		end
@@ -281,6 +334,27 @@ local function say(text: string)
 	end
 end
 
+-- Marks a line of a list as a favourite, or takes the mark away.
+function Fav.flip(list: string, name: string, label: string)
+	local names = Fav.list(list)
+	local at = table.find(names, name)
+	if at then
+		table.remove(names, at)
+	elseif #names >= Fav.MOST then
+		say("This list has " .. Fav.MOST .. " favourites already.")
+		return
+	else
+		table.insert(names, name)
+	end
+	local ok, saved = pcall(vise.storage.set, "racemenu.fav." .. list, names)
+	if not ok or saved == false then
+		log("favourites not saved: " .. tostring(saved))
+		say("The favourite could not be saved. It is gone after a restart.")
+	else
+		say(label .. (if at then " is no favourite any more." else " is a favourite. It is on top when the list opens again."))
+	end
+end
+
 local function sel_key(): string
 	return if (kv.find or "") ~= "" then "find" else tostring(ui.tab)
 end
@@ -327,6 +401,7 @@ local BINDS: { [string]: Bind } = {
 	shot = { pad = { "R3" }, keys = {}, letters = { 0x56 } }, -- V
 	find = { pad = { "VIEW", "TOUCHPAD" }, keys = {}, letters = { 0x46 } }, -- F
 	save = { pad = { "START" }, keys = { 0x09 } }, -- Tab
+	star = { pad = {}, keys = {}, letters = { 0x47 } }, -- G; on the controller L1 + the button of "accept"
 	bare = { pad = {}, keys = {}, letters = { 0x4E } }, -- N; on the controller L1 + the button of "reset"
 	move = { pad = {}, keys = {}, letters = { 0x4D } }, -- M; on the controller L1 + the button of "undo"
 	capitals = { pad = { "LB" }, keys = {} },
@@ -490,6 +565,8 @@ local function read_buttons(dt: number)
 			hits.reset, hits.bare = false, true
 		elseif hits.undo then
 			hits.undo, hits.move = false, true
+		elseif hits.accept and ui.dialog == nil then
+			hits.accept, hits.star = false, true
 		end
 	end
 end
@@ -876,6 +953,7 @@ local function on_close()
 		return
 	end
 	ui.open = false
+	Fav.place = ""
 	if ui.make then
 		ui.make = nil
 		pcall(pics_send, "end")
@@ -975,21 +1053,38 @@ local function new_picker(id: string, name: string): Picker
 		key = "", marks = {}, pics = {}, have = 0, asked = 0, find = "", show = {}, kinds = {}, kind = {}, only = 0, unfit = {}, quiet = false }
 end
 
--- Leaves the lines that have every word of the text, and are of the chosen kind.
+function Fav.of(p: Picker, i: number): (string, string)
+	return if p.key ~= "" then p.key else p.name, if (p.marks[i] or "") ~= "" then p.marks[i] else p.names[i]
+end
+
+function Fav.flip_line(p: Picker, i: number)
+	local list, name = Fav.of(p, i)
+	Fav.flip(list, name, p.names[i])
+end
+
+-- Leaves the lines that have every word of the text, and are of the chosen kind; the favourites come first.
 local function search_in(p: Picker, text: string)
 	p.find, p.show = text, {}
+	local starred: { [string]: boolean } = {}
+	for _, name in ipairs(Fav.list((Fav.of(p, 1)))) do
+		starred[name] = true
+	end
+	local rest = {}
 	local words = string.split(string.lower(text), " ")
 	for i, name in ipairs(p.names) do
 		local low = string.lower(name .. " " .. (p.kinds[p.kind[i]] or ""))
 		low ..= " " .. string.gsub(low, "[%-%.']", " ") -- "bae luxe" finds Bae-Luxe
-		local all = (p.only == 0 or p.kind[i] == p.only) and not p.unfit[i]
+		local _, mark = Fav.of(p, i)
+		local star = starred[mark] == true
+		local all = (p.only == 0 or p.kind[i] == p.only or (star and p.only > #p.kinds)) and not p.unfit[i]
 		for _, w in ipairs(words) do
 			all = all and string.find(low, w, 1, true) ~= nil
 		end
 		if all then
-			table.insert(p.show, i)
+			table.insert(if star then p.show else rest, i)
 		end
 	end
+	table.move(rest, 1, #rest, #p.show + 1, p.show)
 	if #p.show > 0 and table.find(p.show, p.sel) == nil then
 		p.sel = p.show[1]
 	end
@@ -1121,6 +1216,7 @@ local function go_tab(n: number)
 	ui.keys = nil
 	ui.scroll = 0
 	kv.find = ""
+	Fav.place = ""
 	send("tab\t" .. ui.tab)
 end
 
@@ -1323,6 +1419,8 @@ local function list_page(dt: number)
 	end
 	if hits.move then
 		pick_move()
+	elseif hits.star and r then
+		Fav.flip("rows", Fav.row(r), r.name)
 	elseif hits.accept and r then
 		press_row(r)
 	elseif hits.reset and r and r.kind == "m" then
@@ -1505,6 +1603,16 @@ end
 
 local GRID, CELL, CELL_H = 4, 150, 204 -- pictures in a row, and the room for one with its name
 
+-- What the list shows next: everything, one kind after the other, the favourites.
+function Fav.next_kind(p: Picker): number
+	local last = #p.kinds + (if #Fav.list((Fav.of(p, 1))) > 0 then 1 else 0)
+	return if p.only >= last then 0 else p.only + 1
+end
+
+function Fav.kind_name(p: Picker, only: number): string
+	return if only == 0 then "All" else p.kinds[only] or "Favourites"
+end
+
 local function has_grid(p: Picker): boolean
 	return p.have > 0
 end
@@ -1563,8 +1671,10 @@ local function pick_page(p: Picker, dt: number)
 		end
 	elseif hits.find then
 		find()
-	elseif hits.redo and #p.kinds > 0 then
-		p.only = (p.only + 1) % (#p.kinds + 1)
+	elseif (hits.star or (hits.undo and ui.pad)) and n > 0 then
+		Fav.flip_line(p, p.sel)
+	elseif hits.redo and Fav.next_kind(p) ~= p.only then
+		p.only = Fav.next_kind(p)
 		search_in(p, p.find)
 	elseif hits.reset and p.key ~= "" then
 		ask_pictures(p)
@@ -2094,7 +2204,7 @@ end
 -- A button of the controller, or its key. Returns the width it took.
 local KEY_NAMES: { [string]: string } = {
 	A = "Enter", B = "Esc", X = "R", Y = "Z", RB = "Y", LT = "Q", RT = "E", L3 = "T", R3 = "V", VIEW = "F", MENU = "Tab",
-	LB = "Shift", RS = "WASD", LR = "< >",
+	LB = "Shift", RS = "WASD", LR = "< >", STAR = "G",
 }
 local function button(name: string, x: number, y: number): number
 	local kind = tostring(vise.input.pad_type())
@@ -2159,7 +2269,7 @@ local LIST_Y, LIST_END = 284, 926
 
 -- The button a hint stands for, by the name it is drawn under.
 local HINTS: { [string]: string } = { A = "accept", B = "back", X = "reset", Y = "undo", RB = "redo", LT = "prev", RT = "next",
-	L3 = "light", R3 = "shot", VIEW = "find", MENU = "save", N = "bare", M = "move" }
+	L3 = "light", R3 = "shot", VIEW = "find", MENU = "save", N = "bare", M = "move", STAR = "star" }
 local function button_zone(name: string, x: number, y: number, w: number, h: number)
 	local bind = HINTS[name]
 	if bind then
@@ -2210,6 +2320,16 @@ local function slider(r: Row, x: number, y: number, w: number, hot: boolean, a: 
 	rect(to - k / 2, y + 18.5 - k / 2, k, k, if hot then WHITE else GREY, a, k / 2)
 end
 
+-- The star of a line: gold on a favourite, grey where the pointer or the choice is. A click on it marks the line.
+function Fav.draw(x: number, y: number, on: boolean, near: boolean, click: () -> ())
+	local over = ui.mouse and not covered() and mouse.x >= x - 3 and mouse.x < x + 23 and mouse.y >= y - 5 and mouse.y < y + 25
+	if on or near then
+		local c = if on then GOLD else WHITE
+		g.draw_image("racemenu/star.png", x * U, y * U, 20 * U, 20 * U, c[1], c[2], c[3], if on then 1 elseif over then 0.8 else 0.3)
+	end
+	zone(x - 3, y - 5, 26, 30, click)
+end
+
 local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 	local a = if has(r, "x") then 0.35 else 1
 	local function take()
@@ -2233,9 +2353,9 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 	end
 	local ink = if hot then WHITE else { 0.82, 0.82, 0.80 }
 	local mark = if has(r, "c") then GOLD else ink
-	local tx, ty = x + 22, y + 7
+	local tx, ty = x + 30, y + 7
 	if r.kind == "n" then
-		text(tx, ty, fit(r.name, 24, 262), 24, ink, a, if hot then 1 else 0)
+		text(tx, ty, fit(r.name, 24, 254), 24, ink, a, if hot then 1 else 0)
 		slider(r, x + 292, y + 1, 196, hot or near, a)
 		if not has(r, "x") and r.max > r.min then
 			local last = -1.0
@@ -2253,7 +2373,7 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 			text(x + w - 18, ty + 1, fit(r.value, 22, 210), 22, GREY, a, 0, 2)
 		end
 	else
-		text(tx, ty, fit(r.name, 24, 262), 24, ink, a, if hot then 1 else 0)
+		text(tx, ty, fit(r.name, 24, 254), 24, ink, a, if hot then 1 else 0)
 		local value = fit(if r.kind == "m" then MOVES[ui.move][1] elseif r.kind == "l" then LIGHT_NAMES[ui.light] else r.value, 22, 250)
 		text(x + w - 38, ty + 1, value, 22, mark, a, 0, 2)
 		if hot or near then
@@ -2268,6 +2388,10 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 			end
 		end
 	end
+	Fav.draw(x + 5, y + 10, Fav.has("rows", Fav.row(r)), hot or near, function()
+		take()
+		Fav.flip("rows", Fav.row(r), r.name)
+	end)
 end
 
 -- Keeps the chosen line in view; eased.
@@ -2503,6 +2627,10 @@ local function draw_list()
 		table.insert(list, bare_hint())
 	end
 	table.insert(list, move_hint())
+	if r then
+		local what = if Fav.has("rows", Fav.row(r)) then "Remove favourite" else "Favourite"
+		table.insert(list, if ui.pad then { "LB", what, "A" } else { "STAR", what })
+	end
 	table.insert(list, { "VIEW", "Search" })
 	table.insert(list, { "MENU", "Presets" })
 	table.insert(list, { "RS", "Camera" })
@@ -2547,7 +2675,7 @@ end
 
 local pick_shown: Picker? = nil
 local function draw_pick(p: Picker)
-	local title = if p.only > 0 then p.kinds[p.only] else p.name
+	local title = if p.only > 0 then Fav.kind_name(p, p.only) else p.name
 	panel_head(title)
 	find_field(p.find, "Search in this list")
 	if vise.time.clock() < p.asked then
@@ -2590,6 +2718,10 @@ local function draw_pick(p: Picker)
 			end
 		end)
 		local ink = if hot then WHITE else { 0.82, 0.82, 0.80 }
+		local star = Fav.has(Fav.of(p, i))
+		local function flip()
+			Fav.flip_line(p, i)
+		end
 		if grid then
 			local pw, ph = CELL - 12, (CELL - 12) * 6 / 5
 			local q = p.pics[p.marks[i]]
@@ -2607,6 +2739,10 @@ local function draw_pick(p: Picker)
 				rect(x + 12, y + 12, 12, 12, DARK, 0.8, 6)
 				rect(x + 14, y + 14, 8, 8, GOLD, 1, 4)
 			end
+			if star or hot or near then
+				rect(x + pw - 21, y + 9, 24, 24, DARK, 0.6, 12)
+			end
+			Fav.draw(x + pw - 19, y + 11, star, hot or near, flip)
 			text(x + CELL / 2, y + 10 + ph, fit(p.names[i], 17, CELL - 10, if hot then 1 else 0), 17, ink, 1, if hot then 1 else 0, 1)
 		else
 			if hot then
@@ -2615,7 +2751,8 @@ local function draw_pick(p: Picker)
 			elseif near then
 				fade(x, y, w, ROW_H, WHITE, 0.10, 0.03)
 			end
-			text(x + 44, y + 7, fit(p.names[i], 24, PW - 80), 24, ink, 1, if hot then 1 else 0)
+			text(x + 44, y + 7, fit(p.names[i], 24, PW - 104), 24, ink, 1, if hot then 1 else 0)
+			Fav.draw(x + w - 38, y + 10, star, hot or near, flip)
 			if i == p.on then
 				rect(x + 22, y + 17, 8, 8, GOLD, 1, 4)
 			end
@@ -2644,8 +2781,11 @@ local function draw_pick(p: Picker)
 		table.insert(list, { "X", if p.have == 0 then "Make pictures" else "Pictures" })
 	end
 	table.insert(list, { "LT", if grid then "Page" else "10 lines", "RT" })
-	if #p.kinds > 0 then
-		table.insert(list, { "RB", p.kinds[p.only + 1] or "All" })
+	if #p.show > 0 then
+		table.insert(list, { if ui.pad then "Y" else "STAR", if Fav.has(Fav.of(p, p.sel)) then "Remove favourite" else "Favourite" })
+	end
+	if Fav.next_kind(p) ~= p.only then
+		table.insert(list, { "RB", Fav.kind_name(p, Fav.next_kind(p)) })
 	end
 	if (kv.bare or "") ~= "" then
 		table.insert(list, bare_hint())
