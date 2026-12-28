@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.1.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.1.1: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
 -- Open it on foot with L1 + D-pad up (or F12). The sliders are vi_body.asi's (the CBBE body mod);
 -- racemenu.asi in plugins carries the commands to it. This script draws the menu and moves the camera.
@@ -1043,7 +1043,8 @@ vise.on_tick(function(dt: number)
 				call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
 			end
 		end
-		local l1 = SETTINGS.open_button ~= "" and vise.input.pad_is_down("LB") and not vise.input.pad_is_down("RB")
+		-- On the board the same buttons are Skate's "go to marker".
+		local l1 = SETTINGS.open_button ~= "" and not skating and vise.input.pad_is_down("LB") and not vise.input.pad_is_down("RB")
 		if l1 then
 			call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, 0x4CF871D0, false) -- D-pad up is the phone too
 		end
