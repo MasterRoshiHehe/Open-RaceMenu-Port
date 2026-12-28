@@ -109,6 +109,7 @@ type Row = {
 	max: number,
 	base: number,
 	was: number,
+	ends: string?, -- what the ends of a slider are, "least|most"
 	top: boolean?, -- a favourite, listed above the headings
 }
 type Item = { y: number, h: number, heading: string?, row: Row? }
@@ -126,6 +127,7 @@ local ROW_H, HEAD_H = 41, 52
 local Outfit = {
 	on = false,
 	camera = false, -- the player turned the view, so it is ours; before that the wardrobe's own camera stays
+	turn = 0, -- L1 or R1 was pressed: the tab before or after this one
 	l1 = 2, -- L1 is 0 up, 1 down, 2 down and used for something
 	mask_of = "", -- the outfit whose mask is asked for
 	-- What the player rests on is shown on the character, as in the wardrobe. It is worn only when it is chosen.
@@ -299,7 +301,7 @@ local function read_state(text: string)
 			end
 			table.insert(new_rows, {
 				id = f[2], tab = num(3), heading = f[4], name = f[5], value = value, kind = f[7], flags = f[8],
-				at = num(9), min = num(10), max = num(11), base = num(12), was = num(13),
+				at = num(9), min = num(10), max = num(11), base = num(12), was = num(13), ends = f[14],
 			})
 		elseif #f >= 2 then
 			new_kv[f[1]] = f[2]
@@ -598,14 +600,18 @@ end
 local hits: { [string]: boolean } = {} -- pressed in this tick
 
 -- L1 and R1 go through the outfit menu's tabs, as in the wardrobe. L1 is also held for other things, so it counts when it
--- is let go and nothing else was done.
+-- is let go and nothing else was done. From inside a list they do the same: L2 and R2 are for its pages.
 function Outfit.shoulders()
-	if not Outfit.on or ui.pick or ui.keys or ui.dialog then
+	Outfit.turn = 0
+	if not Outfit.on or ui.make or ui.keys or ui.dialog then
 		Outfit.l1 = 2
 		return
 	end
+	local list = ui.pick ~= nil
 	if hits.redo and ui.pad then
-		hits.redo, hits.next = false, true
+		hits.redo, Outfit.turn = false, 1
+	elseif list and not ui.pad and (hits.prev or hits.next) then
+		Outfit.turn = if hits.next then 1 else -1
 	end
 	if pad_down("LB") then
 		Outfit.l1 = if Outfit.l1 == 0 then 1 else Outfit.l1
@@ -618,8 +624,13 @@ function Outfit.shoulders()
 			Outfit.l1 = 2
 		end
 	else
-		hits.prev = hits.prev or Outfit.l1 == 1
+		if Outfit.l1 == 1 then
+			Outfit.turn = -1
+		end
 		Outfit.l1 = 0
+	end
+	if Outfit.turn ~= 0 and not list then
+		hits.prev, hits.next = Outfit.turn < 0, Outfit.turn > 0
 	end
 end
 
@@ -814,7 +825,9 @@ local function shot_for(r: Row?): (string, boolean)
 		return false
 	end
 	if Outfit.on then
-		if tab == "Tops" then
+		if r and (r.kind == "n" or string.sub(r.id, 1, 1) == "h") then
+			return "chest", false
+		elseif tab == "Tops" then
 			return "upper", false
 		elseif tab == "Bottoms" then
 			return "legs", false
@@ -1565,6 +1578,25 @@ function Outfit.options(r: Row?, p: Picker?)
 		elseif p == nil and r and r.kind == "t" and string.sub(r.id, 1, 1) == "w" then string.sub(r.id, 2) else ""
 	if p and item ~= "" then
 		title = p.names[p.sel]
+	end
+	local is_clothes = item ~= "" and (p == nil or string.sub(p.id, 1, 1) == "c")
+	for _, row in ipairs(rows) do
+		if p and row.id == p.id and row.tab == 0 then
+			is_clothes = false -- a list of ready-made outfits
+		end
+	end
+	if is_clothes and string.find(kv.worn or "", item, 1, true) == nil then
+		add("Add as layer", "layer\tw" .. item)
+	end
+	if item ~= "" and string.find(kv.shaped or "", item, 1, true) then
+		table.insert(options, { label = "Breast shape in this top...", run = function()
+			ui.pick = nil
+			Outfit.forget()
+			ui.tab, ui.scroll = #tabs - 1, 0
+			send("page\tp" .. item)
+		end })
+	end
+	if p and item ~= "" then
 		table.insert(options, { label = if Fav.has(Fav.of(p, p.sel)) then "Remove favourite" else "Favourite", run = function()
 			Fav.flip_line(p, p.sel)
 		end })
@@ -1592,6 +1624,12 @@ function Outfit.options(r: Row?, p: Picker?)
 	if item ~= "" and string.find(kv.styled or "", item, 1, true) then
 		add("Next style", "step\tv" .. item .. "\t1")
 	end
+	if p and p.tree and Fav.next_kind(p) ~= p.only then
+		table.insert(options, { label = if p.only == 0 then "Show only favourites" else "Show all of them", run = function()
+			p.only = Fav.next_kind(p)
+			search_in(p, p.find)
+		end })
+	end
 	table.insert(options, { label = "Save what is worn as a new outfit...", run = Outfit.save_new })
 	if (kv.undo or "") ~= "" then
 		add("Undo", "undo", kv.undo)
@@ -1612,7 +1650,6 @@ function Outfit.options(r: Row?, p: Picker?)
 	end
 	switch("Show all clothing", "all", "xall")
 	switch("Hide underwear", "hidden", "xunderwear")
-	switch("Same kind twice", "both", "xboth")
 	table.insert(options, { label = "What is worn, piece by piece", run = function()
 		ui.pick = nil
 		go_tab(#tabs - 1)
@@ -2004,6 +2041,12 @@ local function has_grid(p: Picker): boolean
 end
 
 local function pick_page(p: Picker, dt: number)
+	if Outfit.on and Outfit.turn ~= 0 then
+		ui.pick = nil
+		fresh_buttons()
+		go_tab(ui.tab + Outfit.turn)
+		return
+	end
 	bare_button()
 	local n = #p.show
 	local before = p.sel
@@ -2819,7 +2862,13 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 	local tx, ty = x + 30, y + ROW_H / 2 - 13.5
 	if r.kind == "n" then
 		text(tx, ty, fit(r.name, 24, 254), 24, ink, a)
-		slider(r, x + 292, y + ROW_H / 2 - 19.5, 196, hot, a)
+		-- What the ends are is written below the line, where the name does not say it.
+		local ends = string.split(r.ends or "", "|")
+		slider(r, x + 292, y + ROW_H / 2 - (if #ends == 2 then 27 else 19.5), 196, hot, a)
+		if #ends == 2 then
+			text(x + 292, y + ROW_H / 2 + 2, ends[1], 16, soft, a)
+			text(x + 292 + 196, y + ROW_H / 2 + 2, ends[2], 16, soft, a, 0, 2)
+		end
 		if not has(r, "x") and r.max > r.min then
 			local last = -1.0
 			zone(x + 292, y, 196, ROW_H, take, nil, function(part)
@@ -2988,7 +3037,7 @@ function Outfit.head()
 		local on = i - 1 == ui.tab and (kv.find or "") == ""
 		local s = string.upper(name)
 		local w = wide(s, 22, 2) + 34
-		local over = ui.pick == nil and not on and ui.mouse and not covered() and mouse.x >= x and mouse.x < x + w
+		local over = ui.make == nil and not (on and ui.pick == nil) and ui.mouse and not covered() and mouse.x >= x and mouse.x < x + w
 			and mouse.y >= y and mouse.y < y + h
 		if on then
 			Ward.lean(x, y, w, h, WHITE, 1)
@@ -2997,8 +3046,9 @@ function Outfit.head()
 			Ward.lean(x + 1.2, y + 1, w - 2.4, h - 2, if over then Ward.line else Ward.tab, 1)
 		end
 		text(x + w / 2, y + 6, s, 22, if on then DARK else WHITE, 1, 2, 1)
-		if ui.pick == nil then
+		if ui.make == nil then
 			zone(x, y - 6, w, h + 12, function()
+				ui.pick = nil
 				go_tab(i - 1)
 			end)
 		end
@@ -3339,9 +3389,6 @@ local function draw_pick(p: Picker)
 			end
 		end
 		table.insert(list, { "MENU", "Options" })
-		if Fav.next_kind(p) ~= p.only then
-			table.insert(list, { "RB", if p.only == 0 then "Favourites" else "All" })
-		end
 		table.insert(list, { "VIEW", "Search" })
 		table.insert(list, { "RS", "Camera" })
 		table.insert(list, { "B", "Back" })
@@ -3352,11 +3399,13 @@ local function draw_pick(p: Picker)
 	if Fav.pictured(p) then
 		table.insert(list, { "X", if p.have == 0 then "Make pictures" else "Pictures" })
 	end
-	table.insert(list, { "LT", if grid then "Page" else "10 lines", "RT" })
+	if not Outfit.on then
+		table.insert(list, { "LT", if grid then "Page" else "10 lines", "RT" })
+	end
 	if #p.show > 0 then
 		table.insert(list, { if ui.pad then "Y" else "STAR", if Fav.has(Fav.of(p, p.sel)) then "Remove favourite" else "Favourite" })
 	end
-	if Fav.next_kind(p) ~= p.only then
+	if Fav.next_kind(p) ~= p.only and not Outfit.on then
 		table.insert(list, { "RB", Fav.kind_name(p, Fav.next_kind(p)) })
 	end
 	if (kv.bare or "") ~= "" then
