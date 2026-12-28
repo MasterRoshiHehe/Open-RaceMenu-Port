@@ -278,7 +278,7 @@ function Fav.first(all: { Row }, now: { [string]: string }): { Row }
 	end
 	local top, rest = {}, {}
 	for _, r in ipairs(all) do
-		r.top = Fav.top[Fav.row(r)] == true
+		r.top = Fav.top[Fav.row(r)] == true and (now.order or "") == "" -- a page with an order of the player's own keeps it
 		table.insert(if r.top then top else rest, r)
 	end
 	return table.move(rest, 1, #rest, #top + 1, top)
@@ -2319,16 +2319,17 @@ end
 
 -- A place on the screen that can be clicked. The drawing lists them anew each time, what lies on top last.
 type Zone = { x: number, y: number, w: number, h: number, click: (() -> ())?, over: (() -> ())?, drag: ((number) -> ())?,
-	fall: ((number) -> ())? } -- like drag, with the pointer's height
+	fall: ((number) -> ())?, -- like drag, with the pointer's height
+	pull: Row? } -- a row that can be dragged to another place: it is clicked when the button is let go
 local zones: { Zone } = {}
 local clip_top, clip_end = 0, 1080 -- where the list that is being drawn can be seen
 local dragged: Zone? = nil
 
 local function zone(x: number, y: number, w: number, h: number, click: (() -> ())?, over: (() -> ())?, drag: ((number) -> ())?,
-	fall: ((number) -> ())?)
+	fall: ((number) -> ())?, pull: Row?)
 	local top, foot = math.max(y, clip_top), math.min(y + h, clip_end)
 	if foot > top then
-		table.insert(zones, { x = x, y = top, w = w, h = foot - top, click = click, over = over, drag = drag, fall = fall })
+		table.insert(zones, { x = x, y = top, w = w, h = foot - top, click = click, over = over, drag = drag, fall = fall, pull = pull })
 	end
 end
 
@@ -2347,6 +2348,50 @@ end
 local PX, PW = 48, 600 -- the panel's left edge and width
 local FIND_Y = 226 -- the search field
 local pick_scroll = 0.0
+
+local LIST_Y, LIST_END = 284, 926 -- where the list begins and ends; the outfit menu's begins higher
+
+-- A row on its way to another place. `to`: the line that it would go before, once it has moved.
+type Pull = { row: Row, y: number, click: (() -> ())?, to: number? }
+local pull: Pull? = nil
+
+local function pull_tick(p: Pull)
+	local from, last = 0, 0
+	for i, r in ipairs(rows) do
+		if has(r, "d") then
+			last = i -- they come first
+		end
+		if r.id == p.row.id then
+			from = i
+		end
+	end
+	if from == 0 or covered() or ui.pick then
+		pull = nil
+	elseif mouse.down == 0 then
+		pull = nil
+		local to = p.to
+		if to == nil then
+			if p.click then
+				p.click()
+			end
+		else
+			ui.sel[sel_key()] = p.row.id
+			local at = if to > from then to - 1 else to
+			if at ~= from then
+				send("move\t" .. p.row.id .. "\t" .. (at - 1))
+			end
+		end
+	elseif p.to or math.abs(mouse.y - p.y) > 14 then
+		ui.loose = true
+		if mouse.y < LIST_Y + 30 then
+			ui.scroll -= 9
+		elseif mouse.y > LIST_END - 30 then
+			ui.scroll += 9
+		end
+		ui.scroll = clamp(ui.scroll, 0, math.max(0, items_h - (LIST_END - LIST_Y)))
+		p.to = clamp(math.floor((mouse.y - LIST_Y + ui.scroll) / ROW_H + 0.5) + 1, 1, last + 1)
+	end
+end
 
 local function mouse_tick()
 	local h = 1080
@@ -2373,10 +2418,15 @@ local function mouse_tick()
 			if z.drag or z.fall then
 				dragged = z
 			end
-			if z.click then
+			if z.pull then
+				pull = { row = z.pull, y = mouse.y, click = z.click, to = nil }
+			elseif z.click then
 				z.click()
 			end
 		end
+	end
+	if pull then
+		pull_tick(pull)
 	end
 	if mouse.down == 0 then
 		mouse.turning, dragged = false, nil
@@ -2813,7 +2863,6 @@ local function button(name: string, x: number, y: number): number
 	return w
 end
 
-local LIST_Y, LIST_END = 284, 926 -- where the list begins and ends; the outfit menu's begins higher
 
 -- The button a hint stands for, by the name it is drawn under.
 local HINTS: { [string]: string } = { A = "accept", B = "back", X = "reset", Y = "undo", RB = "redo", LT = "prev", RT = "next",
@@ -2892,7 +2941,7 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 		if r.kind ~= "n" and not first then
 			press_row(r)
 		end
-	end)
+	end, nil, nil, nil, if has(r, "d") then r else nil)
 	local near = ui.mouse and mouse.x >= x and mouse.x < x + w and mouse.y >= math.max(y, clip_top)
 		and mouse.y < math.min(y + ROW_H, clip_end) and not covered()
 	if hot then
@@ -3112,6 +3161,8 @@ function Outfit.foot(at: number, of: number)
 	text(PX + 4 + wide(s, 24) + 14, 940, "/   " .. of, 24, GREY, 1)
 	if (kv.busy or "") ~= "" then
 		text(PX + PW - 4, 941, kv.busy .. "...", 21, GOLD, 0.95, 0, 2)
+	elseif (kv.order or "") ~= "" and ui.mouse then
+		text(PX + PW - 4, 941, "Drag to change the order", 21, GREY, 1, 0, 2)
 	end
 end
 
@@ -3178,7 +3229,7 @@ local function draw_list()
 		end
 	end
 	if #rows == 0 then
-		text(PX + PW / 2, LIST_Y + 60, if find_text ~= "" then "Nothing found" else "", 22, GREY, 1, 0, 1)
+		text(PX + PW / 2, LIST_Y + 60, if find_text ~= "" then "Nothing found" elseif Outfit.on then "Nothing here yet" else "", 22, GREY, 1, 0, 1)
 	end
 	g.push_clip_rect(PX * U, LIST_Y * U, PW * U, (LIST_END - LIST_Y) * U)
 	clip_top, clip_end = LIST_Y, LIST_END
@@ -3194,6 +3245,12 @@ local function draw_list()
 				fade(PX + 36 + w, y + 32, PW - 60 - w, 1, WHITE, 0.3, 0)
 			end
 		end
+	end
+	if pull and pull.to then
+		local y = mouse.y - ROW_H / 2
+		rect(PX + 24, y, PW - 60, ROW_H, Ward.navy, 0.92)
+		text(PX + 48, y + ROW_H / 2 - 13.5, fit(pull.row.name, 24, PW - 110), 24, WHITE, 1)
+		rect(PX + 8, LIST_Y + (pull.to - 1) * ROW_H - ui.scroll - 2, PW - 16, 4, GOLD, 1, 2)
 	end
 	g.pop_clip_rect()
 	clip_top, clip_end = 0, 1080
