@@ -710,6 +710,29 @@ local function pressed(name: string, every: number, dt: number): boolean
 	return false
 end
 
+-- Walls: how far the camera can go from her towards where it wants to be, as in Better Shower ----
+
+local hit_bufs = { buffer.create(4), buffer.create(16), buffer.create(16), buffer.create(16) }
+
+local function wall_at(ped: any, sx: number, sy: number, sz: number, ex: number, ey: number, ez: number): number?
+	-- Map (1) and objects (16); things without collision (4) do not count.
+	local ok, h = call("SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE", "v3,v3,i32,h,i32->i32",
+		sx, sy, sz, ex, ey, ez, 17, ped, 4)
+	if not ok or type(h) ~= "number" or h <= 0 then
+		return nil
+	end
+	local hit, at = hit_bufs[1], hit_bufs[2]
+	buffer.writei32(hit, 0, 0)
+	local got, status = call("SHAPETEST::GET_SHAPE_TEST_RESULT", "i32,buf,buf,buf,buf,b->i32",
+		math.floor(h), hit, at, hit_bufs[3], hit_bufs[4], false)
+	if not got or status ~= 2 or buffer.readi32(hit, 0) == 0 then
+		return nil
+	end
+	local x, y, z = buffer.readf32(at, 0) - sx, buffer.readf32(at, 4) - sy, buffer.readf32(at, 8) - sz
+	local far = math.sqrt(x * x + y * y + z * z)
+	return if far > 0.05 and far < 1000 then far else nil
+end
+
 -- Scene: camera, light, the character stands still ----------------------------
 
 type View = { x: number, y: number, z: number, far: number, fov: number, yaw: number, tilt: number }
@@ -725,6 +748,7 @@ local scene = {
 	turned = false, -- the yaw is on the character's back because of the row
 	shown = "",
 	now = nil :: View?,
+	reach = nil :: number?, -- metres from her to the camera, less than wanted before a wall
 	heading = 0.0,
 	other = nil :: number?, -- the way somebody else stands whom the camera looks at
 	no_cam = false,
@@ -755,7 +779,7 @@ local function stop_scene(at_once: boolean)
 		end
 		scene.cam = nil
 	end
-	scene.now = nil
+	scene.now, scene.reach = nil, nil
 end
 
 local function drop_old_cam()
@@ -1032,6 +1056,26 @@ local function run_scene(dt: number)
 	local cx = n.x + fx * flat - sx * side
 	local cy = n.y + fy * flat - sy * side
 	local cz = n.z + n.far * math.sin(n.tilt)
+
+	-- Not through a wall: one ray to the camera and four to the corners around it. It comes in at once and goes
+	-- back out at 2.8 m a second.
+	local dx, dy, dz = cx - n.x, cy - n.y, cz - n.z
+	local want = math.sqrt(dx * dx + dy * dy + dz * dz)
+	if want > 0.01 then
+		local k = (want + 0.14) / want
+		local ex, ey, ez = n.x + dx * k, n.y + dy * k, n.z + dz * k
+		local free = want
+		for _, o in { { 0, 0, 0 }, { sx, sy, 0 }, { -sx, -sy, 0 }, { 0, 0, 1 }, { 0, 0, -1 } } do
+			local hit = wall_at(scene.ped, n.x, n.y, n.z, ex + o[1] * 0.08, ey + o[2] * 0.08, ez + o[3] * 0.08)
+			if hit then
+				free = math.min(free, math.max(hit - 0.14, math.min(0.3, want)))
+			end
+		end
+		local reach = scene.reach
+		reach = if reach == nil or free <= reach then free else math.min(free, reach + 2.8 * dt)
+		scene.reach = reach
+		cx, cy, cz = n.x + dx * reach / want, n.y + dy * reach / want, n.z + dz * reach / want
+	end
 
 	if scene.cam == nil then
 		local ok, cam = call("CAMERA::CREATE_CAMERA_WITH_PARAMS", "u32,v3,v3,f32,b,i32->i32",
