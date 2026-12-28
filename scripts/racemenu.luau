@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.2.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.2.1: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
 -- Open it on foot with L1 + D-pad up (or F12). The sliders are vi_body.asi's (the CBBE body mod);
 -- racemenu.asi in plugins carries the commands to it. This script draws the menu and moves the camera.
@@ -579,25 +579,19 @@ vise.events.on("skate.state", function(payload: any)
 end)
 
 -- nil: fine. Otherwise why not, or "" where nothing needs to be said.
+-- PLAYER::IS_PLAYER_CONTROL_ON is no check for this: under that name Leonida has "is this button prompt valid".
 local function why_not(): string?
 	local ok, me = call("PLAYER::PLAYER_PED_ID", "->h")
 	if not ok or not vise.native.handle_valid(me) then
-		return ""
+		return "The character is not there yet."
 	end
 	local ok_dead, dead = call("ENTITY::IS_ENTITY_DEAD", "h->b", me)
 	if ok_dead and dead == true then
-		return ""
+		return "Not while the character is down."
 	end
 	local ok_fade, fade = call("CAMERA::IS_SCREEN_FADED_OUT", "->b")
 	if ok_fade and fade == true then
-		return ""
-	end
-	local ok_id, id = call("PLAYER::PLAYER_ID", "->i32")
-	if ok_id and type(id) == "number" then
-		local ok_c, control = call("PLAYER::IS_PLAYER_CONTROL_ON", "i32->b", id)
-		if ok_c and control == false then
-			return ""
-		end
+		return "Not while the screen is black."
 	end
 	if skating then
 		return "Put the board away first."
@@ -675,6 +669,7 @@ vise.events.on("racemenu.state", function(payload: any)
 		elseif ui.asked > 0 then
 			ui.asked = 0
 			say(note or "")
+			log("not opened: " .. (note or ""))
 		end
 	end
 	ui.notice = number or ""
@@ -1085,6 +1080,7 @@ vise.on_tick(function(dt: number)
 		local key = SETTINGS.open_key ~= 0 and vise.input.just_pressed(SETTINGS.open_key)
 		if ((combo and not combo_was) or key) and ui.asked == 0 then
 			local why = why_not()
+			log(string.format("open pressed (%s): %s", if key then "key" else "controller", why or "asking the body mod"))
 			if why == nil then
 				ui.asked = now
 				send("open")
