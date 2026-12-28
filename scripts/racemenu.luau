@@ -363,6 +363,7 @@ local ui = {
 	asked = 0.0, -- when "open" was sent, 0 = not waiting
 	tab = 0,
 	sel = {} :: { [string]: string }, -- the row that was chosen, per tab
+	at = {} :: { [string]: number }, -- and its place
 	focus = "",
 	scroll = 0.0,
 	ping = 0.0,
@@ -424,10 +425,20 @@ end
 
 -- The chosen row and its place among `rows`.
 local function chosen(): (Row?, number)
-	local id = ui.sel[sel_key()]
+	local key = sel_key()
+	local id = ui.sel[key]
 	for i, r in ipairs(rows) do
 		if r.id == id then
+			ui.at[key] = i
 			return r, i
+		end
+	end
+	-- A piece that was taken off has left the list of what is worn: the next one takes its place.
+	if Outfit.on and key ~= "find" and key ~= "page" and string.sub(id or "", 1, 1) == "w" then
+		for i = math.min(ui.at[key] or 0, #rows), 1, -1 do
+			if string.sub(rows[i].id, 1, 1) == "w" then
+				return rows[i], i
+			end
 		end
 	end
 	return rows[1], if #rows > 0 then 1 else 0
