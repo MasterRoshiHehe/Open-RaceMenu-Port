@@ -729,6 +729,8 @@ local scene = {
 	other = nil :: number?, -- the way somebody else stands whom the camera looks at
 	no_cam = false,
 	held = false, -- the character is kept in place and the game's display hidden
+	placed = false, -- the player put the camera where it is, so changing pages leaves it there
+	was = nil :: { shown: string, turned: boolean, yaw: number, zoom: number, lift: number }?, -- before pictures were made
 }
 
 local function stop_scene(at_once: boolean)
@@ -764,6 +766,20 @@ local function drop_old_cam()
 	end
 end
 
+-- Keeps the character in place and hides the game's display. The wardrobe does both itself.
+local function hold_scene()
+	scene.held = true
+	call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", scene.ped, true)
+	if SETTINGS.hide_hud then
+		call("0xE51744387071BD00", "b->", false)
+	end
+end
+
+local function face_scene()
+	local ok_h, h = call("ENTITY::GET_ENTITY_HEADING", "h->f32", scene.ped)
+	scene.heading = if ok_h and type(h) == "number" then h else 0
+end
+
 local function start_scene()
 	local ok, ped = call("PLAYER::PLAYER_PED_ID", "->h")
 	if not ok or not vise.native.handle_valid(ped) then
@@ -775,16 +791,21 @@ local function start_scene()
 	scene.now = nil
 	scene.no_cam = false
 	scene.yaw, scene.zoom, scene.lift, scene.turned, scene.shown = 0.35, 1, 0, false, ""
-	scene.other = nil
-	scene.held = not Outfit.on or kv.away == "1" -- the wardrobe does both itself
-	if scene.held then
-		call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", ped, true)
+	scene.other, scene.placed, scene.was, scene.held = nil, false, nil, false
+	if not Outfit.on or kv.away == "1" then
+		hold_scene()
 	end
-	if scene.held and SETTINGS.hide_hud then
-		call("0xE51744387071BD00", "b->", false)
+	face_scene()
+end
+
+-- Whether the camera goes to what is chosen. In the outfit menu only between its first tab, the outfits, and its last,
+-- what is worn: there are the clothes. In RaceMenu until the player has moved the camera.
+local function scene_follows(r: Row?): boolean
+	if Outfit.on then
+		local tab = if r then r.tab else ui.tab
+		return tab > 0 and tab < #tabs - 1
 	end
-	local ok_h, h = call("ENTITY::GET_ENTITY_HEADING", "h->f32", ped)
-	scene.heading = if ok_h and type(h) == "number" then h else 0
+	return not scene.placed
 end
 
 -- The point a shot follows. A bone that is missing falls back to the middle of the body.
@@ -936,7 +957,22 @@ local function run_scene(dt: number)
 		scene.lift = clamp(scene.lift + mouse.dy * 1.6, -0.9, 0.9)
 	end
 
-	local name, behind = shot_for((chosen()))
+	if rx ~= 0 or ry ~= 0 or mouse.turning or ui.shot then
+		scene.placed = true
+	end
+	if make and scene.was == nil then
+		scene.was = { shown = scene.shown, turned = scene.turned, yaw = scene.yaw, zoom = scene.zoom, lift = scene.lift }
+	elseif make == nil and scene.was then
+		local was = scene.was
+		scene.shown, scene.turned, scene.yaw, scene.zoom, scene.lift = was.shown, was.turned, was.yaw, was.zoom, was.lift
+		scene.was = nil
+	end
+
+	local r = chosen()
+	local name, behind = if scene.shown ~= "" then scene.shown else "body", scene.turned
+	if scene_follows(r) then
+		name, behind = shot_for(r)
+	end
 	if ui.shot then
 		name, behind = ui.shot, scene.turned
 	end
@@ -1092,6 +1128,18 @@ local function on_switch()
 	ui.sel = {}
 	Outfit.asked, Fav.place = "", ""
 	fresh_buttons()
+	if scene.on then
+		scene.placed = true -- it stays where it is
+		if not scene.held and not Outfit.on then
+			-- The wardrobe has let go of her, and with it of every camera.
+			hold_scene()
+			face_scene()
+			if scene.cam ~= nil then
+				call("CAMERA::SET_CAM_ACTIVE", "i32,b->", scene.cam, true)
+				call("CAMERA::RENDER_SCRIPT_CAMS", "b,b,i32,b,b,i32->", true, false, 0, true, false, 0)
+			end
+		end
+	end
 	log(if Outfit.on then "on to the outfits" else "on to RaceMenu")
 end
 
@@ -2462,7 +2510,7 @@ local function mouse_tick()
 	if mouse.wheel ~= 0 and not covered() and ui.make == nil then
 		local notches = mouse.wheel / 120
 		if ui.mouse and mouse.x > PX + PW + 32 then
-			Outfit.camera = true
+			Outfit.camera, scene.placed = true, true
 			scene.zoom = clamp(scene.zoom * math.exp(-notches * 0.12), 0.45, 1.9)
 		else
 			ui.loose = true
@@ -3144,7 +3192,16 @@ end
 
 -- The wardrobe's title and tabs, over the whole width: its page is still there below.
 function Outfit.head()
-	text(PX, 26, "WARDROBE", 44, WHITE, 1, 2)
+	-- A click on the name leads to RaceMenu, as RaceMenu's leads here.
+	local name_w = wide("WARDROBE", 44, 2)
+	local on_name = ui.pick == nil and ui.mouse and not covered() and mouse.x >= PX and mouse.x < PX + name_w
+		and mouse.y >= 24 and mouse.y < 74
+	text(PX, 26, "WARDROBE", 44, if on_name then GOLD else WHITE, 1, 2)
+	if ui.pick == nil then
+		zone(PX, 24, name_w, 50, function()
+			send("racemenu")
+		end)
+	end
 	text(PX + PW - 4, 45, string.upper(kv.lead or ""), 20, GREY, 1, 1, 2)
 	local y, h = 84, 36
 	local x = PX + button("LB", PX, y + 5) + 12
