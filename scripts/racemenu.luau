@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.8.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason, and an outfit
+-- RaceMenu for Leonida 0.9.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason, and an outfit
 -- menu in place of the game's wardrobe (outfit_menu.luau opens it there).
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
@@ -102,7 +102,7 @@ type Row = {
 	heading: string,
 	name: string,
 	value: string,
-	kind: string, -- n number, o list, s step only, t switch, a button, f a saved outfit
+	kind: string, -- n number, o list, s step only, t switch, a button, f an outfit, p the page of the saved outfits
 	flags: string,
 	at: number,
 	min: number,
@@ -128,6 +128,11 @@ local Outfit = {
 	camera = false, -- the player turned the view, so it is ours; before that the wardrobe's own camera stays
 	l1 = 2, -- L1 is 0 up, 1 down, 2 down and used for something
 	mask_of = "", -- the outfit whose mask is asked for
+	-- What the player rests on is shown on the character, as in the wardrobe. It is worn only when it is chosen.
+	at = "", -- the row or line that the player is on
+	rest = 0.0, -- for how long
+	shown = "", -- what vi_body was last told to show
+	quiet = false, -- it was just chosen: what is worn is shown until the player moves on
 }
 
 local function has(r: Row, flag: string): boolean
@@ -227,7 +232,7 @@ end
 
 -- The page's favourites above everything else.
 function Fav.first(all: { Row }, now: { [string]: string }): { Row }
-	local place = (now.mode or "") .. "/" .. (now.tab or "") .. "/" .. (now.find or "")
+	local place = (now.mode or "") .. "/" .. (now.tab or "") .. "/" .. (now.page or "") .. "/" .. (now.find or "")
 	if place ~= Fav.place then
 		Fav.place, Fav.top = place, {}
 		for _, name in ipairs(Fav.list("rows")) do
@@ -274,9 +279,14 @@ local function read_state(text: string)
 	tabs = if kv.tabs then string.split(kv.tabs, "|") else tabs
 	items = {}
 	local y, last = 0, ""
+	-- The wardrobe's own pages have no headings.
+	local plain = if not Outfit.on or (kv.find or "") ~= "" then ""
+		elseif (kv.page or "") ~= "" then kv.page else tabs[(tonumber(kv.tab) or 0) + 1] or ""
 	for _, r in ipairs(rows) do
-		local heading = if r.top then "Favourites" else r.heading
-		if heading ~= last then
+		local heading = if r.top then "Favourites" elseif r.heading == plain then "" else r.heading
+		if heading == "" then
+			last = ""
+		elseif heading ~= last then
 			last = heading
 			table.insert(items, { y = y, h = HEAD_H, heading = last })
 			y += HEAD_H
@@ -299,6 +309,8 @@ type Picker = { id: string, name: string, numbers: { number }, names: { string }
 	find: string, show: { number }, -- the lines that the search leaves
 	kinds: { string }, kind: { number }, only: number, -- what the lines can be, what each is (0: neither), what is shown (0: all)
 	quiet: boolean, -- the line was chosen by a search, not by the player: it is not put on yet
+	-- The groups of the wardrobe: a line can be a group (`in_group`: the one it is in), and the page shows what is in `way`.
+	tree: boolean, outfits: boolean, groups: { [number]: string }, in_group: { string }, way: string, trail: { string },
 	unfit: { [number]: boolean } } -- found not to fit while the pictures were made
 type Pic = { file: string, col: number, row: number, cols: number, rows: number }
 -- Pictures being made: vi_body puts on one line after the other, racemenu.asi takes the picture.
@@ -370,7 +382,7 @@ function Fav.flip(list: string, name: string, label: string)
 end
 
 local function sel_key(): string
-	return if (kv.find or "") ~= "" then "find" else tostring(ui.tab)
+	return if (kv.find or "") ~= "" then "find" elseif Outfit.on and (kv.page or "") ~= "" then "page" else tostring(ui.tab)
 end
 
 -- The chosen row and its place among `rows`.
@@ -1110,7 +1122,8 @@ end)
 
 local function new_picker(id: string, name: string): Picker
 	return { id = id, name = name, numbers = {}, names = {}, sel = 1, on = 1, start = 1, rest = 0,
-		key = "", marks = {}, pics = {}, have = 0, asked = 0, find = "", show = {}, kinds = {}, kind = {}, only = 0, unfit = {}, quiet = false }
+		key = "", marks = {}, pics = {}, have = 0, asked = 0, find = "", show = {}, kinds = {}, kind = {}, only = 0, unfit = {}, quiet = false,
+		tree = false, outfits = false, groups = {}, in_group = {}, way = "", trail = {} }
 end
 
 -- Whether pictures can be made of the list. Not of clothes: there are thousands, and each is worn at a touch.
@@ -1136,7 +1149,15 @@ local function search_in(p: Picker, text: string)
 	end
 	local rest = {}
 	local words = string.split(string.lower(text), " ")
+	-- Without a search the page has the groups and the pieces of the group it is in.
+	local by_group = p.tree and text == "" and p.only == 0
 	for i, name in ipairs(p.names) do
+		if p.tree and (by_group or p.groups[i]) then
+			if by_group and p.in_group[i] == p.way then
+				table.insert(if p.groups[i] == nil and starred[select(2, Fav.of(p, i))] then p.show else rest, i)
+			end
+			continue
+		end
 		local low = string.lower(name .. " " .. (p.kinds[p.kind[i]] or ""))
 		low ..= " " .. string.gsub(low, "[%-%.']", " ") -- "bae luxe" finds Bae-Luxe
 		local _, mark = Fav.of(p, i)
@@ -1158,13 +1179,83 @@ local function search_in(p: Picker, text: string)
 	ui.loose = false
 end
 
+-- Whether a piece or a ready-made outfit is on, by its number in the game.
+function Outfit.worn(mark: string): boolean
+	return mark ~= "" and string.find(kv.worn or "", string.sub(mark, 1, 8), 1, true) ~= nil
+end
+
+-- Goes to a group of the list. A group that has nothing but one other group in it is passed over.
+function Outfit.enter(p: Picker, way: string, from: string?)
+	while true do
+		local only: string?, n = nil, 0
+		for i, inside in ipairs(p.in_group) do
+			if inside == way then
+				n += 1
+				only = p.groups[i]
+			end
+		end
+		if n ~= 1 or only == nil then
+			break
+		end
+		way = only
+	end
+	p.way = way
+	search_in(p, "")
+	p.sel = p.show[1] or 1
+	for _, i in ipairs(p.show) do
+		local group = p.groups[i]
+		if group and from and (from == group or string.sub(from, 1, #group + 1) == group .. ">") then
+			p.sel = i
+			return
+		end
+	end
+	for _, i in ipairs(p.show) do
+		if p.groups[i] == nil and Outfit.worn(p.marks[i]) then
+			p.sel = i
+			return
+		end
+	end
+end
+
+-- Gives the list a line for each of its groups. vi_body names a group with the way to it: "Denim>Default".
+function Outfit.plant(p: Picker)
+	local known: { [string]: boolean } = {}
+	local n = #p.names
+	p.tree = true
+	local used: { [string]: boolean } = {} -- a group that has nothing the player owns is left out, as in the wardrobe
+	for i = 1, n do
+		p.in_group[i] = p.kinds[p.kind[i]] or ""
+		used[p.in_group[i]] = true
+	end
+	for _, kind in ipairs(p.kinds) do
+		local way = ""
+		for _, part in ipairs(if used[kind] then string.split(kind, ">") else {}) do
+			local inside = way
+			way = if way == "" then part else way .. ">" .. part
+			if not known[way] then
+				known[way] = true
+				n += 1
+				p.names[n], p.numbers[n], p.marks[n], p.kind[n] = part, 0, "", 0
+				p.groups[n], p.in_group[n] = way, inside
+			end
+		end
+	end
+	local worn: string? = nil
+	for i, mark in ipairs(p.marks) do
+		if worn == nil and p.groups[i] == nil and Outfit.worn(mark) then
+			worn = p.in_group[i]
+		end
+	end
+	Outfit.enter(p, "", worn)
+end
+
 vise.events.on("racemenu.list", function(payload: any)
 	local text = whole("list", payload)
 	if text == nil or text == "" or not ui.open then
 		return
 	end
 	local id, current, key, kinds = string.match(text, "^([^\t\n]+)\t(%d+)\t?([^\t\n]*)\t?([^\n]*)")
-	local r = chosen()
+	local r: Row? = chosen()
 	if id == nil or id ~= ui.want_list or r == nil or (r.id ~= id and not (Outfit.on and Outfit.mask_of ~= "")) then
 		return
 	end
@@ -1199,7 +1290,12 @@ vise.events.on("racemenu.list", function(payload: any)
 	end
 	if #p.names > 0 then
 		p.on, p.start = p.sel, p.sel
-		search_in(p, "")
+		if Outfit.on and string.sub(id, 1, 1) == "c" then
+			p.outfits = r.tab == 0
+			Outfit.plant(p)
+		else
+			search_in(p, "")
+		end
 		if Fav.pictured(p) then
 			p.asked = vise.time.clock() + 0.12
 			pics_send("index\t" .. p.key)
@@ -1273,6 +1369,29 @@ end
 
 local function nothing() end
 
+-- A new page: vi_body shows what is worn again.
+function Outfit.forget()
+	Outfit.at, Outfit.rest, Outfit.shown, Outfit.quiet = "", 0, "", false
+end
+
+-- `id`: the row or line that the player is on, "" for one that has nothing to show.
+function Outfit.look(at: string, id: string, dt: number)
+	if at ~= Outfit.at then
+		Outfit.at, Outfit.rest, Outfit.quiet = at, 0, false
+	end
+	Outfit.rest += dt
+	local show = if Outfit.quiet then "" else id
+	if show ~= Outfit.shown and (show == "" or Outfit.rest > 0.15) then
+		Outfit.shown = show
+		send("try\t" .. show)
+	end
+end
+
+-- It was chosen, so what is on the character is what is worn.
+function Outfit.took()
+	Outfit.quiet, Outfit.shown = true, ""
+end
+
 local function go_tab(n: number)
 	if #tabs == 0 then
 		return
@@ -1283,6 +1402,8 @@ local function go_tab(n: number)
 	ui.scroll = 0
 	kv.find = ""
 	Fav.place = ""
+	kv.page = ""
+	Outfit.forget()
 	send("tab\t" .. ui.tab)
 end
 
@@ -1350,43 +1471,118 @@ function Outfit.save_new()
 	end)
 end
 
--- What can be done with a saved outfit.
+function Outfit.sure(label: string, about: string, line: string)
+	ask(label, about, { { label = "Yes", run = function()
+		send(line)
+	end }, { label = "No", run = nothing } }, 2)
+end
+
+-- What X does on an outfit: it is worn, and on an empty place what is worn is saved.
 function Outfit.press(r: Row)
-	local function act(what: string): () -> ()
-		return function()
-			send("act\t" .. r.id .. "\t" .. what)
+	if has(r, "e") and has(r, "r") then
+		send("act\t" .. r.id .. "\tsave")
+	elseif has(r, "e") then
+		Outfit.name("Name of the outfit", "", function(name)
+			send("act\t" .. r.id .. "\tnew:" .. name)
+		end)
+	else
+		send("act\t" .. r.id .. "\twear")
+		Outfit.took()
+	end
+end
+
+-- The wardrobe's other two buttons: square for the trunk, triangle to delete. Its rows of one outfit cannot be deleted;
+-- there it is the button that changes them. nil: the button has nothing to do here.
+function Outfit.extra(r: Row?, button: string): (string?, (() -> ())?)
+	if r == nil or r.kind ~= "f" or has(r, "k") then
+		return nil, nil
+	end
+	local empty, row = has(r, "e"), has(r, "r")
+	local line = "act\t" .. r.id .. "\t"
+	if button == "X" and not empty and not row then
+		return if has(r, "t") then "Remove from trunk" else "Add to trunk", function()
+			send(line .. "trunk")
+		end
+	elseif button == "Y" and row and not empty then
+		return "Save worn here", function()
+			Outfit.sure("Save over " .. r.name .. "?", "What was saved there is gone then.", line .. "save")
+		end
+	elseif button == "Y" and not empty and not row then
+		return "Delete", function()
+			Outfit.sure("Delete " .. r.name .. "?", "The clothes stay yours.", line .. "delete")
 		end
 	end
-	local function sure(label: string, about: string, what: string): () -> ()
-		return function()
-			ask(label, about, { { label = "Yes", run = act(what) }, { label = "No", run = nothing } }, 2)
-		end
-	end
+	return nil, nil
+end
+
+-- Everything that the wardrobe does not have, on a button of its own: first what goes with the row or line, then the rest.
+function Outfit.options(r: Row?, p: Picker?)
 	local options: { Option } = {}
-	local empty, row = has(r, "e"), has(r, "r") -- row: one of the wardrobe's own, Swimwear and the like
-	if not empty then
-		table.insert(options, { label = "Wear it", run = act("wear") })
-	end
-	table.insert(options, { label = "Save what is worn here", run = if empty then act("save")
-		else sure("Save over " .. r.name .. "?", "What was saved there is gone then.", "save") })
-	if not empty then
-		table.insert(options, { label = "Mask of this outfit...", now = if has(r, "m") then "Chosen" else nil, run = function()
-			Outfit.mask_of = r.name
-			ui.want_list = "m" .. string.sub(r.id, 2)
-			send("list\t" .. ui.want_list)
+	local title, about = "Options", ""
+	local function add(label: string, line: string, now: string?)
+		table.insert(options, { label = label, now = now, run = function()
+			send(line)
+			Outfit.took()
 		end })
 	end
-	if not empty and not row then
-		table.insert(options, { label = if has(r, "t") then "Take it out of the trunk" else "Add to the trunk", run = act("trunk") })
-		table.insert(options, { label = "Rename...", run = function()
-			Outfit.name("New name of " .. r.name, "", function(name)
-				send("act\t" .. r.id .. "\tname:" .. name)
-			end)
+	local item = if p and p.groups[p.sel] == nil then string.sub(p.marks[p.sel] or "", 1, 8)
+		elseif p == nil and r and r.kind == "t" and string.sub(r.id, 1, 1) == "w" then string.sub(r.id, 2) else ""
+	if p and item ~= "" then
+		title = p.names[p.sel]
+		table.insert(options, { label = if Fav.has(Fav.of(p, p.sel)) then "Remove favourite" else "Favourite", run = function()
+			Fav.flip_line(p, p.sel)
 		end })
-		table.insert(options, { label = "Delete...", run = sure("Delete " .. r.name .. "?", "The clothes stay yours.", "delete") })
+	elseif p == nil and r then
+		title, about = r.name, r.value
+		if r.kind == "f" and not has(r, "k") and not has(r, "e") then
+			local id = "act\t" .. r.id .. "\t"
+			if not has(r, "r") then
+				table.insert(options, { label = "Save over it...", run = function()
+					Outfit.sure("Save over " .. r.name .. "?", "What was saved there is gone then.", id .. "save")
+				end })
+				table.insert(options, { label = "Rename...", run = function()
+					Outfit.name("New name of " .. r.name, "", function(name)
+						send(id .. "name:" .. name)
+					end)
+				end })
+			end
+			table.insert(options, { label = "Mask of this outfit...", now = if has(r, "m") then "Chosen" else nil, run = function()
+				Outfit.mask_of = r.name
+				ui.want_list = "m" .. string.sub(r.id, 2)
+				send("list\t" .. ui.want_list)
+			end })
+		end
 	end
-	table.insert(options, { label = "Back", run = nothing })
-	ask(r.name, r.value, options, 1)
+	if item ~= "" and string.find(kv.styled or "", item, 1, true) then
+		add("Next style", "step\tv" .. item .. "\t1")
+	end
+	table.insert(options, { label = "Save what is worn as a new outfit...", run = Outfit.save_new })
+	if (kv.undo or "") ~= "" then
+		add("Undo", "undo", kv.undo)
+	end
+	if (kv.redo or "") ~= "" then
+		add("Redo", "redo", kv.redo)
+	end
+	add("Take everything off", "act\txbare\t")
+	add("Back to how it was", "act\txback\t")
+	local function switch(label: string, key: string, id: string)
+		table.insert(options, { label = label, now = if kv[key] == "1" then "On" else "Off", run = function()
+			send("step\t" .. id .. "\t1")
+			if id == "xall" then
+				ui.pick = nil -- its list is another one now
+				Outfit.forget()
+			end
+		end })
+	end
+	switch("Show all clothing", "all", "xall")
+	switch("Hide underwear", "hidden", "xunderwear")
+	switch("Same kind twice", "both", "xboth")
+	table.insert(options, { label = "What is worn, piece by piece", run = function()
+		ui.pick = nil
+		go_tab(#tabs - 1)
+	end })
+	add("Open the game's wardrobe", "act\txgame\t")
+	ask(title, about, options, 1)
 end
 
 local function leave()
@@ -1470,14 +1666,20 @@ local function press_row(r: Row)
 		set_light(ui.light + 1)
 	elseif r.kind == "f" then
 		Outfit.press(r)
+	elseif r.kind == "p" then
+		Outfit.forget()
+		ui.scroll = 0
+		send("page\t" .. r.id)
 	elseif r.id == "xnew" then
 		Outfit.save_new()
 	elseif r.kind == "o" then
 		Outfit.mask_of = ""
+		Outfit.forget()
 		ui.want_list = r.id
 		send("list\t" .. r.id)
 	elseif r.kind == "t" or r.kind == "s" then
 		send("step\t" .. r.id .. "\t1\t1")
+		Outfit.took()
 	elseif r.kind == "a" then
 		if has(r, "g") then
 			name_and(r.name, function(name)
@@ -1529,7 +1731,7 @@ local function list_page(dt: number)
 		go_tab(ui.tab + 1)
 		return
 	end
-	if r and r.kind ~= "a" and r.kind ~= "f" and not has(r, "x") then
+	if r and r.kind ~= "a" and r.kind ~= "f" and not (Outfit.on and (r.kind == "o" or r.kind == "p")) and not has(r, "x") then
 		for _, side in ipairs({ "left", "right" }) do
 			local t = held[side] or 0
 			if pressed(side, if r.kind == "n" then 0.06 else 0.26, dt) then
@@ -1544,6 +1746,8 @@ local function list_page(dt: number)
 			end
 		end
 	end
+	local _, square = Outfit.extra(r, "X")
+	local _, triangle = Outfit.extra(r, "Y")
 	if hits.move and Outfit.on then
 		send("redo")
 	elseif hits.move then
@@ -1552,12 +1756,17 @@ local function list_page(dt: number)
 		Fav.flip("rows", Fav.row(r), r.name)
 	elseif hits.accept and r then
 		press_row(r)
+	elseif hits.reset and square then
+		square()
+	elseif hits.undo and triangle then
+		triangle()
 	elseif hits.reset and r and r.kind == "m" then
 		set_move(1)
 	elseif hits.reset and r and r.kind == "l" then
 		set_light(1)
-	elseif hits.reset and r and r.kind ~= "a" and r.kind ~= "f" then
+	elseif hits.reset and r and r.kind ~= "a" and r.kind ~= "f" and r.kind ~= "p" then
 		send("reset\t" .. r.id)
+		Outfit.took()
 	elseif hits.undo then
 		send("undo")
 	elseif hits.redo then
@@ -1565,15 +1774,22 @@ local function list_page(dt: number)
 	elseif hits.find then
 		find()
 	elseif hits.save and Outfit.on then
-		Outfit.save_new()
+		Outfit.options(r, nil)
 	elseif hits.save then
 		go_tab(0)
 	elseif hits.back then
-		if (kv.find or "") ~= "" then
+		if (kv.find or "") ~= "" or (kv.page or "") ~= "" then
 			go_tab(ui.tab)
 		else
 			leave()
 		end
+	end
+	if Outfit.on and ui.open and ui.dialog == nil then
+		local now = chosen()
+		local id = if now then now.id else ""
+		-- On the page of what is worn, a piece that was taken off stays off.
+		local shows = now and ((now.kind == "f" and not has(now, "e")) or (sel_key() == "find" and string.sub(id, 1, 1) == "w"))
+		Outfit.look(sel_key() .. id, if shows then id else "", dt)
 	end
 end
 
@@ -1736,6 +1952,9 @@ local GRID, CELL, CELL_H = 4, 150, 204 -- pictures in a row, and the room for on
 
 -- What the list shows next: everything, one kind after the other, the favourites.
 function Fav.next_kind(p: Picker): number
+	if p.tree then -- its groups are pages
+		return if p.only == 0 and #Fav.list((Fav.of(p, 1))) > 0 then #p.kinds + 1 else 0
+	end
 	local last = #p.kinds + (if #Fav.list((Fav.of(p, 1))) > 0 then 1 else 0)
 	return if p.only >= last then 0 else p.only + 1
 end
@@ -1790,7 +2009,32 @@ local function pick_page(p: Picker, dt: number)
 		ui.pick = nil
 		fresh_buttons()
 	end
-	if hits.accept and n > 0 then
+	local group = p.groups[p.sel]
+	if hits.save and Outfit.on then
+		Outfit.options(nil, p)
+		return
+	elseif hits.accept and n > 0 and p.tree then
+		if group then
+			table.insert(p.trail, p.way)
+			Outfit.enter(p, group)
+		else
+			send("wear\t" .. p.id .. "\t" .. p.numbers[p.sel])
+			Outfit.took()
+		end
+	elseif hits.back and p.tree then
+		if p.find ~= "" or p.only ~= 0 then
+			p.only = 0
+			Outfit.enter(p, p.way)
+		elseif #p.trail > 0 then
+			local from = p.way
+			Outfit.enter(p, table.remove(p.trail) :: string, from)
+		else
+			Outfit.forget()
+			send("try\t")
+			shut()
+			return
+		end
+	elseif hits.accept and n > 0 then
 		put(p.sel)
 		shut()
 	elseif hits.back then
@@ -1802,15 +2046,21 @@ local function pick_page(p: Picker, dt: number)
 		end
 	elseif hits.find then
 		find()
-	elseif (hits.star or (hits.undo and ui.pad)) and n > 0 then
+	elseif (hits.star or (hits.undo and ui.pad)) and n > 0 and group == nil then
 		Fav.flip_line(p, p.sel)
 	elseif hits.redo and Fav.next_kind(p) ~= p.only then
 		p.only = Fav.next_kind(p)
 		search_in(p, p.find)
 	elseif hits.reset and Fav.pictured(p) then
 		ask_pictures(p)
+	elseif p.tree then
+		-- Below: what the player rests on is shown, but not worn.
 	elseif p.rest > 0.3 and n > 0 and not p.quiet then
 		put(p.sel) -- resting on a line shows it on the character
+	end
+	if p.tree then
+		local shows = #p.show > 0 and not p.quiet and p.groups[p.sel] == nil and not Outfit.worn(p.marks[p.sel])
+		Outfit.look(p.way .. "/" .. p.sel, if shows then p.id .. "\t" .. p.numbers[p.sel] else "", dt)
 	end
 end
 
@@ -2511,8 +2761,10 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 		ui.loose = true -- the list stays where it is under the pointer
 	end
 	zone(x, y, w, ROW_H, function()
+		-- An outfit or a piece is shown by the first click and worn by the second one, as in the lists.
+		local first = Outfit.on and not hot and (r.kind == "f" or (r.kind == "t" and string.sub(r.id, 1, 1) == "w" and (kv.find or "") ~= ""))
 		take()
-		if r.kind ~= "n" then
+		if r.kind ~= "n" and not first then
 			press_row(r)
 		end
 	end)
@@ -2544,14 +2796,14 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 		text(x + w - 18, ty + 1, r.value, 22, mark, a, 0, 2)
 	else
 		-- The name and the value share the line; the shorter one leaves its room to the other.
-		local plain = r.kind == "a" or r.kind == "f"
+		local plain = r.kind == "a" or r.kind == "f" or r.kind == "p" or (Outfit.on and r.kind == "o")
 		local all = w - 48 - (if plain then 24 else 54)
 		local value = if r.kind == "m" then MOVES[ui.move][1] elseif r.kind == "l" then LIGHT_NAMES[ui.light] else r.value
 		value = fit(value, 22, math.max(if plain then 210 else 250, all - wide(r.name, 24)))
 		local vw = if value == "" then 0 else wide(value, 22)
 		text(tx, ty, fit(r.name, 24, math.max(254, all - vw)), 24, ink, a)
 		if plain then
-			text(x + w - 18, ty + 1, value, 22, soft, a, 0, 2)
+			text(x + w - 18, ty + 1, value, 22, if has(r, "c") then mark else soft, a, 0, 2)
 			if has(r, "w") then
 				Ward.diamond(x + w - 36 - vw, y + ROW_H / 2 - 6, hot)
 			end
@@ -2691,7 +2943,7 @@ end
 
 -- The wardrobe's title and tabs, over the whole width: its page is still there below.
 function Outfit.head()
-	text(PX, 26, "OUTFITS", 44, WHITE, 1, 2)
+	text(PX, 26, "WARDROBE", 44, WHITE, 1, 2)
 	text(PX + PW - 4, 45, string.upper(kv.lead or ""), 20, GREY, 1, 1, 2)
 	local y, h = 84, 36
 	local x = PX + button("LB", PX, y + 5) + 12
@@ -2833,45 +3085,60 @@ local function draw_list()
 	end
 	local list = {}
 	if r then
-		if r.kind == "o" or r.kind == "m" then
+		if Outfit.on and (r.kind == "o" or r.kind == "p") then
+			table.insert(list, { "A", "Select" })
+		elseif r.kind == "o" or r.kind == "m" then
 			table.insert(list, { "A", "List" })
 			table.insert(list, { "LR", "Change" })
 		elseif r.kind == "n" then
 			table.insert(list, { "LR", "Change" })
 			table.insert(list, { "LB", "Fine" })
 		elseif r.kind == "f" then
-			table.insert(list, { "A", "Wear, save, trunk..." })
+			table.insert(list, { "A", if has(r, "e") then "Save here" else "Wear" })
 		elseif r.kind == "t" and string.sub(r.id, 1, 1) == "w" then
-			table.insert(list, { "A", if r.value == "On" then "Take off" else "Put on" })
+			table.insert(list, { "A", if r.value == "On" then "Remove" else "Wear" })
 		else
 			table.insert(list, { "A", if r.kind == "a" then "Select" else "Change" })
 		end
 		if Outfit.on then
-			if r.kind == "o" and r.value ~= "Nothing" then
+			local square = Outfit.extra(r, "X")
+			if square then
+				table.insert(list, { "X", square })
+			elseif r.kind == "o" and r.value ~= "" then
 				table.insert(list, { "X", "Take off" })
 			end
 		elseif r.kind ~= "a" then
 			table.insert(list, { "X", "Reset" })
 		end
 	end
-	if (kv.undo or "") ~= "" then
+	local triangle = Outfit.extra(r, "Y")
+	if triangle then
+		table.insert(list, { "Y", triangle })
+	elseif (kv.undo or "") ~= "" then
 		table.insert(list, { "Y", "Undo" })
 	end
+	if Outfit.on then
+		table.insert(list, { "MENU", "Options" })
+		table.insert(list, { "VIEW", "Search" })
+		table.insert(list, { "RS", "Camera" })
+		table.insert(list, { "L3", "Light" })
+		table.insert(list, { "B", if find_text ~= "" or (kv.page or "") ~= "" then "Back" else "Exit" })
+		hints(list)
+		return
+	end
 	if (kv.redo or "") ~= "" then
-		table.insert(list, if Outfit.on and ui.pad then { "LB", "Redo", "Y" } else { "RB", "Redo" })
+		table.insert(list, { "RB", "Redo" })
 	end
 	if (kv.bare or "") ~= "" then
 		table.insert(list, bare_hint())
 	end
-	if not Outfit.on then
-		table.insert(list, move_hint())
-	end
+	table.insert(list, move_hint())
 	if r then
 		local what = if Fav.has("rows", Fav.row(r)) then "Remove favourite" else "Favourite"
 		table.insert(list, if ui.pad then { "LB", what, "A" } else { "STAR", what })
 	end
 	table.insert(list, { "VIEW", "Search" })
-	table.insert(list, { "MENU", if Outfit.on then "Save outfit" else "Presets" })
+	table.insert(list, { "MENU", "Presets" })
 	table.insert(list, { "RS", "Camera" })
 	table.insert(list, { "R3", "View" })
 	table.insert(list, { "L3", "Light: " .. string.lower(LIGHT_NAMES[ui.light]) })
@@ -2914,7 +3181,7 @@ end
 
 local pick_shown: Picker? = nil
 local function draw_pick(p: Picker)
-	local title = if p.only > 0 then Fav.kind_name(p, p.only) else p.name
+	local title = if p.only > 0 then Fav.kind_name(p, p.only) elseif p.way ~= "" then string.match(p.way, "[^>]+$") or p.name else p.name
 	panel_head(title)
 	find_field(p.find, if Outfit.on then "Search in " .. title else "Search in this list")
 	if vise.time.clock() < p.asked then
@@ -2950,7 +3217,10 @@ local function draw_pick(p: Picker)
 		zone(x, y, w, high, function()
 			ui.loose = true
 			p.quiet = false
-			if p.sel == i then
+			if p.groups[i] then
+				p.sel = i
+				mouse.asked = "accept"
+			elseif p.sel == i then
 				mouse.asked = "accept"
 			else
 				p.sel, p.rest = i, 1
@@ -2993,8 +3263,10 @@ local function draw_pick(p: Picker)
 				fade(x, y + ROW_H - 1, w, 1, WHITE, 0.17, 0.02)
 			end
 			text(x + 44, y + ROW_H / 2 - 13.5, fit(p.names[i], 24, PW - 104), 24, ink, 1)
-			Fav.draw(x + w - 38, y + ROW_H / 2 - 10.5, star, hot or near, flip, hot)
-			if i == p.on then
+			if p.groups[i] == nil then
+				Fav.draw(x + w - 38, y + ROW_H / 2 - 10.5, star, hot or near, flip, hot)
+			end
+			if (if p.tree then Outfit.worn(p.marks[i]) else i == p.on) then
 				Ward.diamond(x + 19, y + ROW_H / 2 - 6, hot)
 			end
 		end
@@ -3019,6 +3291,25 @@ local function draw_pick(p: Picker)
 		return -- they have their own
 	elseif ui.keys then
 		hints({ { "A", "Done typing" }, { "B", "Clear the search" } })
+		return
+	end
+	if p.tree then
+		local group = p.groups[p.sel] ~= nil
+		local list = {}
+		if #p.show > 0 then
+			table.insert(list, { "A", if group then "Select" elseif Outfit.worn(p.marks[p.sel]) and not p.outfits then "Remove" else "Wear" })
+			if not group then
+				table.insert(list, { if ui.pad then "Y" else "STAR", if Fav.has(Fav.of(p, p.sel)) then "Remove favourite" else "Favourite" })
+			end
+		end
+		table.insert(list, { "MENU", "Options" })
+		if Fav.next_kind(p) ~= p.only then
+			table.insert(list, { "RB", if p.only == 0 then "Favourites" else "All" })
+		end
+		table.insert(list, { "VIEW", "Search" })
+		table.insert(list, { "RS", "Camera" })
+		table.insert(list, { "B", "Back" })
+		hints(list)
 		return
 	end
 	local list = { { "A", "Take it" }, { "B", if p.find ~= "" then "Show all" else "Leave it as it was" }, { "VIEW", "Search" } }
