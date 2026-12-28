@@ -1,4 +1,4 @@
-"""Draws the category icons of the menu (white on clear, 64 px) and the phone app's icon (128 px). Our own shapes, nothing taken from Skyrim or SkyUI."""
+"""Draws the category icons of the menu (white on clear, 64 px), the mouse pointer and the phone app's icon (128 px). Our own shapes, nothing taken from Skyrim or SkyUI."""
 import math
 import sys
 from pathlib import Path
@@ -172,6 +172,21 @@ def phone_icon():
     return base
 
 
+def pointer():
+    """An arrow with its tip in the top left corner."""
+    shape = [(6, 6), (6, 82), (26, 64), (40, 94), (54, 88), (41, 59), (68, 59)]
+    edge, inner = Image.new("L", (800, 800), 0), Image.new("L", (800, 800), 0)
+    at = [(x * 8, y * 8) for x, y in shape]
+    ImageDraw.Draw(edge).line(at + at[:2], fill=255, width=76, joint="curve")
+    ImageDraw.Draw(edge).polygon(at, fill=255)
+    ImageDraw.Draw(inner).polygon(at, fill=255)
+    edge, inner = (i.resize((64, 64), Image.LANCZOS) for i in (edge, inner))
+    img = Image.new("RGB", (64, 64), (10, 10, 12))
+    img.paste((245, 243, 236), (0, 0), inner)
+    img.putalpha(edge)
+    return img
+
+
 if __name__ == "__main__":
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
@@ -183,3 +198,4 @@ if __name__ == "__main__":
         img.putalpha(alpha)
         img.save(out / f"{draw.__name__}.png")
     phone_icon().save(out / "phone.png")
+    pointer().save(out / "pointer.png")

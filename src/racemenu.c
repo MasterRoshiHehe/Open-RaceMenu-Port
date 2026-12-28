@@ -9,7 +9,14 @@
  *   racemenu_read          -> event "racemenu.state" / "racemenu.list" / "racemenu.look"
  *                             {"n":number,"i":part,"of":parts,"t":text}
  *
- * No game hooks, no memory writes, no natives.
+ * While the menu is open it also reads the mouse and the keys the menu uses, and
+ * keeps them from the game and from other mods' hotkeys (VISE's scripts have no
+ * mouse position, and the game may be played with a controller):
+ *
+ *   event "racemenu.input" {"m":moved,"x":0..1,"y":0..1,"dx":way,"dy":way,"b":buttons,"w":wheel,"k":"13 65"}
+ *
+ * No game hooks, no memory writes, no natives. The mouse and the keyboard are read
+ * with Windows' own low level hooks, which are gone when the menu is closed.
  */
 #define WIN32_LEAN_AND_MEAN
 #define PSAPI_VERSION 2
@@ -22,7 +29,7 @@
 #include <string.h>
 #include "vise.h"
 
-#define RM_VERSION "0.1.0"
+#define RM_VERSION "0.4.0"
 #define WIRE_VERSION 1
 #define PART 20000    /* text bytes per event; escaped it stays below VISE's 32768 */
 #define MOST 1000000  /* a text longer than this is a mistake */
@@ -40,6 +47,7 @@ static double g_wait;
 static unsigned int g_seen[3];
 static unsigned char *g_buf;
 static size_t g_room;
+static volatile LONG g_open;  /* the menu is open */
 
 static void logf_(vise_log_level_t lvl, const char *fmt, ...)
 {
@@ -164,6 +172,204 @@ size_t rm_part_end(const unsigned char *t, size_t len, size_t at)
     return end;
 }
 
+/* Mouse and keyboard --------------------------------------------------------- */
+
+static volatile LONG g_running;     /* the thread with the hooks is there */
+static volatile LONG64 g_beat;      /* when the last tick was, and the last word of the menu, which says something every */
+static volatile LONG64 g_word;      /* second: a game that hangs or a script that is gone gets no input taken away */
+static SRWLOCK g_lock = SRWLOCK_INIT;
+static struct {
+    int placed, moved, buttons, tapped, wheel;
+    double x, y, dx, dy;            /* parts of the game's window; the way goes on where the window ends */
+    unsigned char key[256];         /* 1: down, 2: pressed since it was last told */
+} g_in;                             /* only what was kept from the game */
+static char g_told[600];
+
+/* The game's window if it is in front, and the menu is open and alive. */
+static HWND input_window(void)
+{
+    DWORD pid = 0;
+    HWND w;
+    if (!g_open || (LONG64)GetTickCount64() - g_beat > 1500 || (LONG64)GetTickCount64() - g_word > 4000) return NULL;
+    w = GetForegroundWindow();
+    if (w) GetWindowThreadProcessId(w, &pid);
+    return pid == GetCurrentProcessId() ? w : NULL;
+}
+
+/* The mouse at `pt`, seen from where it was. The game may hold it in the middle of the window, and the
+ * moves that are kept back leave it where it is, so the way it went counts and not the place. */
+static void mouse_moved(HWND w, POINT pt)
+{
+    POINT was, in;
+    RECT c;
+    if (!GetCursorPos(&was) || !GetClientRect(w, &c) || c.right <= 0 || c.bottom <= 0) return;
+    if (!g_in.placed) {
+        in = was;
+        ScreenToClient(w, &in);
+        g_in.x = (double)in.x / c.right;
+        g_in.y = (double)in.y / c.bottom;
+        if (g_in.x < 0 || g_in.x > 1 || g_in.y < 0 || g_in.y > 1) g_in.x = g_in.y = 0.5;
+        g_in.placed = 1;
+    }
+    if (pt.x == was.x && pt.y == was.y) return;
+    g_in.dx += (double)(pt.x - was.x) / c.right;
+    g_in.dy += (double)(pt.y - was.y) / c.bottom;
+    g_in.x += (double)(pt.x - was.x) / c.right;
+    g_in.y += (double)(pt.y - was.y) / c.bottom;
+    if (g_in.x < 0) g_in.x = 0;
+    if (g_in.x > 1) g_in.x = 1;
+    if (g_in.y < 0) g_in.y = 0;
+    if (g_in.y > 1) g_in.y = 1;
+    g_in.moved = 1;
+}
+
+static LRESULT CALLBACK on_mouse(int code, WPARAM msg, LPARAM lp)
+{
+    const MSLLHOOKSTRUCT *e = (const MSLLHOOKSTRUCT *)lp;
+    int bit = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ? 1 : msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ? 2
+            : msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP ? 4 : 0;
+    int down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN, keep = 0;
+    HWND w;
+    if (code != HC_ACTION) return CallNextHookEx(NULL, code, msg, lp);
+    w = input_window();
+    AcquireSRWLockExclusive(&g_lock);
+    if (bit && !down) {             /* let go: the game hears of it only if it heard of the press */
+        keep = (g_in.buttons & bit) != 0;
+        g_in.buttons &= ~bit;
+    } else if (w) {
+        if (bit) { g_in.buttons |= bit; g_in.tapped |= bit; keep = 1; }
+        else if (msg == WM_MOUSEWHEEL) { g_in.wheel += (short)HIWORD(e->mouseData); keep = 1; }
+        else if (msg == WM_MOUSEMOVE) { mouse_moved(w, e->pt); keep = 1; }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    return keep ? 1 : CallNextHookEx(NULL, code, msg, lp);
+}
+
+/* The keys the menu knows, and those that write a name. */
+static int menu_key(DWORD k)
+{
+    return k == VK_BACK || k == VK_TAB || k == VK_RETURN || k == VK_ESCAPE || k == VK_SPACE || (k >= VK_PRIOR && k <= VK_DOWN)
+        || (k >= '0' && k <= '9') || (k >= 'A' && k <= 'Z') || (k >= VK_OEM_1 && k <= VK_OEM_3) || (k >= VK_OEM_4 && k <= VK_OEM_7);
+}
+
+static int is_down(int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; }
+
+static LRESULT CALLBACK on_key(int code, WPARAM msg, LPARAM lp)
+{
+    const KBDLLHOOKSTRUCT *e = (const KBDLLHOOKSTRUCT *)lp;
+    int keep = 0;
+    if (code != HC_ACTION || e->vkCode > 255 || !menu_key(e->vkCode)) return CallNextHookEx(NULL, code, msg, lp);
+    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+        AcquireSRWLockExclusive(&g_lock);
+        keep = g_in.key[e->vkCode] & 1;
+        g_in.key[e->vkCode] &= 2;
+        ReleaseSRWLockExclusive(&g_lock);
+    } else if (g_in.key[e->vkCode] & 1) { /* still held; the menu may be gone by now, and the game must not get the rest */
+        keep = 1;
+    } else if (input_window() && !is_down(VK_MENU) && !is_down(VK_CONTROL) && !is_down(VK_LWIN) && !is_down(VK_RWIN)
+               && !is_down((int)e->vkCode)) { /* one that is down already was pressed before the menu came */
+        AcquireSRWLockExclusive(&g_lock);
+        g_in.key[e->vkCode] = 3;
+        ReleaseSRWLockExclusive(&g_lock);
+        keep = 1;
+    }
+    return keep ? 1 : CallNextHookEx(NULL, code, msg, lp);
+}
+
+/* Something that was kept from the game is still held down. */
+static int holding(void)
+{
+    int i;
+    for (i = 0; i < 256; i++) if (g_in.key[i] & 1) return 1;
+    return g_in.buttons != 0;
+}
+
+static DWORD WINAPI input_thread(void *self)
+{
+    typedef HANDLE (WINAPI *fn_dpi)(HANDLE);
+    fn_dpi dpi = (fn_dpi)(void *)GetProcAddress(GetModuleHandleA("user32.dll"), "SetThreadDpiAwarenessContext");
+    MSG msg;
+    if (dpi) dpi((HANDLE)(INT_PTR)-4); /* real pixels, per monitor */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); /* every move of the mouse waits for this */
+    HHOOK mouse = SetWindowsHookExW(WH_MOUSE_LL, on_mouse, (HINSTANCE)self, 0);
+    HHOOK keys = SetWindowsHookExW(WH_KEYBOARD_LL, on_key, (HINSTANCE)self, 0);
+    UINT_PTR timer = SetTimer(NULL, 0, 200, NULL);
+    ULONGLONG end = 0;
+    while (timer && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        DispatchMessageW(&msg);
+        if (g_open) end = 0;
+        else if (!end) end = GetTickCount64() + 3000;
+        if (end && (!holding() || GetTickCount64() > end)) break;
+    }
+    if (timer) KillTimer(NULL, timer);
+    if (mouse) UnhookWindowsHookEx(mouse);
+    if (keys) UnhookWindowsHookEx(keys);
+    InterlockedExchange(&g_running, 0);
+    FreeLibraryAndExitThread((HMODULE)self, 0);
+    return 0;
+}
+
+static void start_input(void)
+{
+    HMODULE self = NULL;
+    HANDLE t;
+    if (InterlockedExchange(&g_running, 1)) return;
+    /* The thread holds the plugin, so it can not be unloaded under it. */
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const char *)(void *)&input_thread, &self)) return;
+    t = CreateThread(NULL, 0, input_thread, self, 0, NULL);
+    if (t) { CloseHandle(t); return; }
+    logf_(VISE_LOG_WARN, "racemenu: no mouse, the thread did not start (%lu)", GetLastError());
+    FreeLibrary(self);              /* g_running stays set: said once */
+}
+
+static void tell_input(void)
+{
+    char out[sizeof g_told];
+    int n, i, news, held = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    if (!input_window()) {          /* another window is in front: what is let go there is not heard here */
+        g_in.buttons = g_in.tapped = g_in.wheel = g_in.placed = 0;
+        memset(g_in.key, 0, sizeof g_in.key);
+    }
+    news = g_in.moved || g_in.wheel;
+    held = g_in.buttons | g_in.tapped;
+    n = sprintf(out, "{\"m\":%d,\"x\":%.5f,\"y\":%.5f,\"dx\":%.5f,\"dy\":%.5f,\"b\":%d,\"w\":%d,\"k\":\"",
+                g_in.moved, g_in.x, g_in.y, g_in.dx, g_in.dy, g_in.buttons | g_in.tapped, g_in.wheel);
+    for (i = 0; i < 256; i++) {
+        held |= g_in.key[i];
+        if (g_in.key[i] && n < (int)sizeof out - 10) n += sprintf(out + n, "%d ", i);
+        g_in.key[i] &= 1;
+    }
+    g_in.moved = g_in.tapped = g_in.wheel = 0;
+    g_in.dx = g_in.dy = 0;
+    ReleaseSRWLockExclusive(&g_lock);
+    memcpy(out + n, "\"}", 3);
+    if (!news && (g_told[0] ? strcmp(out, g_told) == 0 : !held)) return;
+    memcpy(g_told, out, sizeof g_told);
+    vise_str_view_t name = { "racemenu.input", 14 }, payload = { out, (size_t)n + 2 };
+    g_host->emit_event(g_host->ctx, name, payload, VISE_EVENT_EMIT_DEFERRED);
+}
+
+static void tick_input(void)
+{
+    InterlockedExchange64(&g_beat, (LONG64)GetTickCount64());
+    if (!g_open) return;
+    start_input();
+    tell_input();
+}
+
+static void set_open(int open)
+{
+    if (open == g_open) return;
+    AcquireSRWLockExclusive(&g_lock);
+    g_in.placed = g_in.moved = g_in.tapped = g_in.wheel = 0;
+    g_in.dx = g_in.dy = 0;
+    if (!g_running) { g_in.buttons = 0; memset(g_in.key, 0, sizeof g_in.key); }
+    ReleaseSRWLockExclusive(&g_lock);
+    g_told[0] = 0;
+    InterlockedExchange(&g_open, open);
+}
+
 static void carry(unsigned int what)
 {
     unsigned int seen = g_seen[what];
@@ -195,6 +401,7 @@ static void carry(unsigned int what)
     }
     free(json);
     g_seen[what] = seen;
+    if (what == 0) set_open(len > 6 && memcmp(g_buf, "open\t1", 6) == 0);
 }
 
 static void VISE_CALL on_cmd(void *user, vise_str_view_t name, vise_str_view_t payload)
@@ -206,6 +413,7 @@ static void VISE_CALL on_cmd(void *user, vise_str_view_t name, vise_str_view_t p
         logf_(VISE_LOG_WARN, "racemenu: a command was not understood (%u bytes)", (unsigned)payload.len);
         return;
     }
+    InterlockedExchange64(&g_word, (LONG64)GetTickCount64());
     if (!g_send && !g_wrong) find_vi_body();
     if (g_send) {
         /* A script that starts again has seen nothing yet. */
@@ -235,6 +443,7 @@ static void VISE_CALL on_tick(void *user, double dt)
     carry(0);
     carry(1);
     carry(2);
+    tick_input();
 }
 
 #define HAS(field) (host->size >= offsetof(vise_host_api_v1, field) + sizeof(host->field) && host->field)
@@ -273,6 +482,7 @@ __declspec(dllexport) void VISE_CALL vise_plugin_shutdown(const vise_host_api_v1
     if (!g_host || host != g_host) return;
     if (HAS(unsubscribe_event) && vise_handle_valid(g_sub)) host->unsubscribe_event(host->ctx, g_sub);
     if (HAS(unregister_tick) && vise_handle_valid(g_tick)) host->unregister_tick(host->ctx, g_tick);
+    set_open(0);
     g_host = NULL;
     g_send = NULL;
     g_read = NULL;

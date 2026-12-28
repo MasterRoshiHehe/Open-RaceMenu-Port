@@ -1,7 +1,8 @@
 --!strict
--- RaceMenu for Leonida 0.3.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.4.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
--- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. The sliders are vi_body.asi's (the CBBE body mod);
+-- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
+-- work in it at any time, whatever the game itself is played with. The sliders are vi_body.asi's (the CBBE body mod);
 -- racemenu.asi in plugins carries the commands to it. This script draws the menu and moves the camera.
 --
 -- Change a setting and save the file: VISE reloads the script at once.
@@ -13,6 +14,9 @@ local SETTINGS = {
 	hide_hud = true,
 	-- Turn the camera the other way with the right stick.
 	invert_turn = false,
+	-- How fast a dragged mouse turns the camera, and how fast its pointer goes.
+	mouse_turn = 1.0,
+	mouse_speed = 1.0,
 }
 
 -- What the camera shows. at: the point it follows; up: metres above it; far: distance; fov: degrees from
@@ -179,6 +183,8 @@ local ui = {
 	pad = true, -- the last button came from a controller
 	shot = nil :: string?, -- chosen with R3, until the category changes
 	light = 1,
+	mouse = false, -- the pointer is shown: the mouse was used last
+	loose = false, -- the list was moved with the wheel and does not follow the chosen row
 	drawn = false, -- the open menu has been on the screen
 	undrawn = 0.0, -- seconds since it was last drawn
 	draw_error = "", -- why the last drawing failed
@@ -234,7 +240,63 @@ local BINDS: { [string]: Bind } = {
 	shot = { pad = { "R3" }, keys = {}, letters = { 0x56 } }, -- V
 	find = { pad = { "VIEW", "TOUCHPAD" }, keys = {}, letters = { 0x46 } }, -- F
 	save = { pad = { "START" }, keys = { 0x09 } }, -- Tab
+	bare = { pad = {}, keys = {}, letters = { 0x4E } }, -- N; on the controller L1 + the button of "reset"
 }
+
+-- Mouse and keyboard, from racemenu.asi while the menu is open: it keeps them from the game, and VISE does not see them then.
+local mouse = {
+	x = 0.0, -- in the menu's units
+	y = 0.0,
+	px = 0.5, -- in parts of the window
+	py = 0.5,
+	down = 0, -- buttons: 1 left, 2 right, 4 middle
+	was = 0,
+	wheel = 0,
+	dx = 0.0,
+	dy = 0.0,
+	turning = false, -- a drag that began beside the panel turns the camera
+	keys = {} :: { [number]: boolean },
+	new_keys = {} :: { [number]: boolean }, -- pressed since the last tick
+	asked = nil :: string?, -- the button whose hint was clicked
+}
+
+local function key_down(k: number): boolean
+	return mouse.keys[k] == true or mouse.new_keys[k] == true or vise.input.is_key_down(k)
+end
+local function key_hit(k: number): boolean
+	return mouse.new_keys[k] == true or vise.input.just_pressed(k)
+end
+local function bit(set: number, one: number): boolean
+	return bit32.band(set, one) ~= 0
+end
+
+vise.events.on("racemenu.input", function(payload: any)
+	if type(payload) ~= "table" or not ui.open then
+		return
+	end
+	local keys: { [number]: boolean } = {}
+	for k in string.gmatch(tostring(payload.k or ""), "%d+") do
+		local n = tonumber(k) :: number
+		keys[n] = true
+		if not mouse.keys[n] then
+			mouse.new_keys[n] = true
+		end
+	end
+	mouse.keys = keys
+	mouse.down = tonumber(payload.b) or 0
+	mouse.wheel += tonumber(payload.w) or 0
+	local x, y = tonumber(payload.x), tonumber(payload.y)
+	if x and y and (payload.m == 1 or mouse.down ~= 0) then
+		if not ui.mouse then
+			mouse.x, mouse.y = x * ui.w * 1080 / ui.h, y * 1080
+		end
+		mouse.dx += tonumber(payload.dx) or 0
+		mouse.dy += tonumber(payload.dy) or 0
+		mouse.px, mouse.py = x, y
+		ui.mouse, ui.pad = true, false
+	end
+end)
+
 local held: { [string]: number } = {} -- seconds since the press; below 0: was down before this page came up
 
 local function is_down(name: string, b: Bind, letters: boolean): (boolean, boolean)
@@ -252,13 +314,13 @@ local function is_down(name: string, b: Bind, letters: boolean): (boolean, boole
 		end
 	end
 	for _, k in ipairs(b.keys) do
-		if vise.input.is_key_down(k) then
+		if key_down(k) then
 			return true, false
 		end
 	end
 	if letters and b.letters then
 		for _, k in ipairs(b.letters) do
-			if vise.input.is_key_down(k) then
+			if key_down(k) then
 				return true, false
 			end
 		end
@@ -279,9 +341,21 @@ local function read_buttons(dt: number)
 			held[name] = 0
 			hits[name] = true
 			ui.pad = pad
+			ui.loose = false
+			if pad then
+				ui.mouse = false
+			end
 		elseif t >= 0 then
 			held[name] = t + dt
 		end
+	end
+	local asked = mouse.asked
+	if asked then
+		mouse.asked = nil
+		hits[asked] = true
+	end
+	if hits.reset and vise.input.pad_is_down("LB") and ui.keys == nil then
+		hits.reset, hits.bare = false, true
 	end
 end
 
@@ -329,6 +403,7 @@ local scene = {
 	shown = "",
 	now = nil :: View?,
 	heading = 0.0,
+	other = nil :: number?, -- the way somebody else stands whom the camera looks at
 	no_cam = false,
 }
 
@@ -376,6 +451,7 @@ local function start_scene()
 	scene.now = nil
 	scene.no_cam = false
 	scene.yaw, scene.zoom, scene.lift, scene.turned, scene.shown = 0.35, 1, 0, false, ""
+	scene.other = nil
 	call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", ped, true)
 	if SETTINGS.hide_hud then
 		call("0xE51744387071BD00", "b->", false)
@@ -492,7 +568,7 @@ local function run_scene(dt: number)
 	local l1 = vise.input.pad_is_down("LB")
 	if ui.keys == nil then
 		local function key(plus: number, minus: number): number
-			return (if vise.input.is_key_down(plus) then 1 else 0) - (if vise.input.is_key_down(minus) then 1 else 0)
+			return (if key_down(plus) then 1 else 0) - (if key_down(minus) then 1 else 0)
 		end
 		rx += key(0x44, 0x41) -- D, A
 		ry += key(0x57, 0x53) -- W, S
@@ -507,6 +583,12 @@ local function run_scene(dt: number)
 		else
 			scene.zoom = clamp(scene.zoom * math.exp(-ry * dt * 1.1), 0.45, 1.9)
 		end
+	end
+
+	if mouse.turning then
+		-- Once across the screen is a full turn.
+		scene.yaw += (if SETTINGS.invert_turn then mouse.dx else -mouse.dx) * 2 * PI * SETTINGS.mouse_turn
+		scene.lift = clamp(scene.lift + mouse.dy * 1.6, -0.9, 0.9)
 	end
 
 	local name, behind = shot_for((chosen()))
@@ -547,7 +629,13 @@ local function run_scene(dt: number)
 
 	-- The camera stands in front of the character and looks back. The panel covers the left part of the
 	-- screen, so it stands a little to the side: the character is then in the middle of what is left.
-	local a = scene.heading + n.yaw
+	if look.other == nil then
+		scene.other = nil
+	elseif scene.other == nil and look.larm and look.rarm then
+		-- From the left shoulder to the right one, and a quarter turn from there: the way she faces.
+		scene.other = math.atan2(look.rarm[2] - look.larm[2], look.rarm[1] - look.larm[1])
+	end
+	local a = (scene.other or scene.heading) + n.yaw
 	local fx, fy = -math.sin(a), math.cos(a)
 	local yaw = a + PI
 	local sx, sy = math.cos(yaw), math.sin(yaw)
@@ -628,6 +716,9 @@ local function on_open()
 	ui.dialog, ui.pick, ui.keys = nil, nil, nil
 	ui.tab = tonumber(kv.tab or "") or 0
 	ui.focus, ui.scroll, ui.shot, ui.check, ui.want_list = "", 0, nil, 0, ""
+	ui.mouse, ui.loose = false, false
+	mouse.down, mouse.was, mouse.wheel, mouse.keys, mouse.new_keys = 0, 0, 0, {}, {}
+	mouse.turning, mouse.asked = false, nil
 	fresh_buttons()
 	-- The camera waits for the first picture of the menu (see tick).
 	ui.drawn, ui.undrawn, ui.draw_error = false, 0, ""
@@ -895,7 +986,19 @@ local function press_row(r: Row)
 	end
 end
 
+-- The clothes off or on again, from any page: to see a body preset while it is chosen or changed.
+local function bare_button()
+	if hits.bare and (kv.bare or "") ~= "" then
+		send("act\ta19\t")
+	end
+end
+
+local function step_row(r: Row, dir: number, size: number)
+	send("step\t" .. r.id .. "\t" .. dir .. "\t" .. size)
+end
+
 local function list_page(dt: number)
+	bare_button()
 	local r, at = chosen()
 	if pressed("up", 0.085, dt) and #rows > 0 then
 		choose_row(if at > 1 then at - 1 elseif hits.up then #rows else 1)
@@ -915,12 +1018,12 @@ local function list_page(dt: number)
 			if pressed(side, if r.kind == "n" then 0.06 else 0.26, dt) then
 				-- L1 held: small steps. Kept pressed for a while: big ones.
 				local size = 1
-				if vise.input.pad_is_down("LB") or vise.input.is_key_down(0x10) then
+				if vise.input.pad_is_down("LB") or key_down(0x10) then
 					size = 0
 				elseif t > 1.5 then
 					size = 2
 				end
-				send("step\t" .. r.id .. "\t" .. (if side == "left" then "-1" else "1") .. "\t" .. size)
+				step_row(r, if side == "left" then -1 else 1, size)
 			end
 		end
 	end
@@ -946,6 +1049,7 @@ local function list_page(dt: number)
 end
 
 local function pick_page(p: Picker, dt: number)
+	bare_button()
 	local n = #p.names
 	local before = p.sel
 	if pressed("up", 0.085, dt) then
@@ -996,22 +1100,48 @@ local function dialog_page(d: Dialog, dt: number)
 end
 
 local MOST_LETTERS = 32
+local function add_letter(k: Keys, c: string)
+	if #k.text < MOST_LETTERS then
+		k.text ..= if k.shift then string.upper(c) else string.lower(c)
+		k.shift = false
+	end
+end
+local function rub_letter(k: Keys)
+	k.text = if #k.text > 0 then shorter(k.text) else ""
+	k.shift = k.text == ""
+end
+local function keys_done(k: Keys)
+	ui.keys = nil
+	fresh_buttons()
+	k.done(k.text)
+end
+-- One of the keys on the screen.
+local function type_key(k: Keys, c: string)
+	if c == "Shift" then
+		k.shift = not k.shift
+	elseif c == "Space" then
+		if k.text ~= "" then
+			add_letter(k, " ")
+		end
+	elseif c == "Delete" then
+		rub_letter(k)
+	elseif c == "Done" then
+		keys_done(k)
+	else
+		add_letter(k, c)
+	end
+end
+
 local function keys_page(k: Keys, dt: number)
 	local before = k.text
 	local function add(c: string)
-		if #k.text < MOST_LETTERS then
-			k.text ..= if k.shift then string.upper(c) else string.lower(c)
-			k.shift = false
-		end
+		add_letter(k, c)
 	end
 	local function rub()
-		k.text = if #k.text > 0 then shorter(k.text) else ""
-		k.shift = k.text == ""
+		rub_letter(k)
 	end
 	local function done()
-		ui.keys = nil
-		fresh_buttons()
-		k.done(k.text)
+		keys_done(k)
 	end
 	local line = KEYBOARD[k.row]
 	if pressed("left", 0.12, dt) then
@@ -1026,16 +1156,16 @@ local function keys_page(k: Keys, dt: number)
 	end
 	-- A real keyboard types too.
 	for vk = 0x30, 0x5A do
-		if (vk <= 0x39 or vk >= 0x41) and vise.input.just_pressed(vk) then
-			k.shift = k.shift or vise.input.is_key_down(0x10)
+		if (vk <= 0x39 or vk >= 0x41) and key_hit(vk) then
+			k.shift = k.shift or key_down(0x10)
 			add(string.char(vk))
 			ui.pad = false
 		end
 	end
-	if vise.input.just_pressed(0x20) and k.text ~= "" then
+	if key_hit(0x20) and k.text ~= "" then
 		add(" ")
 	end
-	if vise.input.just_pressed(0x08) then
+	if key_hit(0x08) then
 		rub()
 	end
 	if pressed("reset", 0.1, dt) then
@@ -1048,20 +1178,9 @@ local function keys_page(k: Keys, dt: number)
 		done()
 		return
 	elseif hits.accept then
-		local c = KEYBOARD[k.row][k.col]
-		if c == "Shift" then
-			k.shift = not k.shift
-		elseif c == "Space" then
-			if k.text ~= "" then
-				add(" ")
-			end
-		elseif c == "Delete" then
-			rub()
-		elseif c == "Done" then
-			done()
+		type_key(k, KEYBOARD[k.row][k.col])
+		if ui.keys == nil then
 			return
-		else
-			add(c)
 		end
 	elseif hits.back then
 		ui.keys = nil
@@ -1072,6 +1191,89 @@ local function keys_page(k: Keys, dt: number)
 	if k.live and k.text ~= before then
 		send("find\t" .. k.text)
 	end
+end
+
+-- The mouse ---------------------------------------------------------------------
+
+-- A place on the screen that can be clicked. The drawing lists them anew each time, what lies on top last.
+type Zone = { x: number, y: number, w: number, h: number, click: (() -> ())?, over: (() -> ())?, drag: ((number) -> ())? }
+local zones: { Zone } = {}
+local clip_top, clip_end = 0, 1080 -- where the list that is being drawn can be seen
+local dragged: Zone? = nil
+
+local function zone(x: number, y: number, w: number, h: number, click: (() -> ())?, over: (() -> ())?, drag: ((number) -> ())?)
+	local top, foot = math.max(y, clip_top), math.min(y + h, clip_end)
+	if foot > top then
+		table.insert(zones, { x = x, y = top, w = w, h = foot - top, click = click, over = over, drag = drag })
+	end
+end
+
+local function under(): Zone?
+	if ui.mouse then
+		for i = #zones, 1, -1 do
+			local z = zones[i]
+			if mouse.x >= z.x and mouse.x < z.x + z.w and mouse.y >= z.y and mouse.y < z.y + z.h then
+				return z
+			end
+		end
+	end
+	return nil
+end
+
+local PX, PW = 48, 600 -- the panel's left edge and width
+local pick_scroll = 0.0
+
+local function mouse_tick()
+	local h = 1080
+	local w = ui.w / (ui.h / 1080)
+	local speed = SETTINGS.mouse_speed
+	if ui.mouse then
+		mouse.x = if speed == 1 then mouse.px * w else clamp(mouse.x + mouse.dx * w * speed, 0, w)
+		mouse.y = if speed == 1 then mouse.py * h else clamp(mouse.y + mouse.dy * h * speed, 0, h)
+	end
+	local new = bit32.band(mouse.down, bit32.bnot(mouse.was))
+	mouse.was = mouse.down
+	local z = under()
+	local beside = mouse.x > PX + PW + 20 and mouse.y < 1024 and (z == nil or z.click == nil)
+	if new ~= 0 then
+		ui.mouse, ui.pad = true, false
+		if beside and ui.keys == nil and ui.dialog == nil then
+			mouse.turning = true
+		elseif z and bit(new, 1) then
+			if z.drag then
+				dragged = z
+			end
+			if z.click then
+				z.click()
+			end
+		end
+	end
+	if mouse.down == 0 then
+		mouse.turning, dragged = false, nil
+	elseif dragged and dragged.drag then
+		dragged.drag(clamp((mouse.x - dragged.x) / dragged.w, 0, 1))
+	end
+	if z and z.over and (mouse.dx ~= 0 or mouse.dy ~= 0) then
+		z.over()
+	end
+	if mouse.wheel ~= 0 and ui.keys == nil and ui.dialog == nil then
+		local notches = mouse.wheel / 120
+		if ui.mouse and mouse.x > PX + PW + 20 then
+			scene.zoom = clamp(scene.zoom * math.exp(-notches * 0.12), 0.45, 1.9)
+		else
+			ui.loose = true
+			if ui.pick then
+				pick_scroll -= notches * 3 * ROW_H
+			else
+				ui.scroll -= notches * 3 * ROW_H
+			end
+		end
+	end
+end
+
+-- After the camera has used them.
+local function mouse_done()
+	mouse.dx, mouse.dy, mouse.wheel, mouse.new_keys = 0, 0, 0, {}
 end
 
 -- The app on the phone ---------------------------------------------------------
@@ -1231,6 +1433,7 @@ local function tick(dt: number)
 		end
 	end
 
+	mouse_tick()
 	read_buttons(dt)
 	local page: any = ui.keys or ui.dialog or ui.pick
 	if page == nil then
@@ -1260,6 +1463,7 @@ local function tick(dt: number)
 		send("focus\t" .. id)
 	end
 	run_scene(dt)
+	mouse_done()
 end
 
 -- VISE stops a tick or a drawing that fails until the script is loaded again. That would leave the character
@@ -1429,8 +1633,19 @@ local function button(name: string, x: number, y: number): number
 	return w
 end
 
-local PX, PW = 48, 600 -- the panel's left edge and width
 local LIST_Y, LIST_END = 236, 926
+
+-- The button a hint stands for, by the name it is drawn under.
+local HINTS: { [string]: string } = { A = "accept", B = "back", X = "reset", Y = "undo", RB = "redo", LT = "prev", RT = "next",
+	L3 = "light", R3 = "shot", VIEW = "find", MENU = "save", N = "bare" }
+local function button_zone(name: string, x: number, y: number, w: number, h: number)
+	local bind = HINTS[name]
+	if bind then
+		zone(x, y, w, h, function()
+			mouse.asked = bind
+		end)
+	end
+end
 
 local function hints(list: { { string } })
 	local sw = ui.w / U
@@ -1438,12 +1653,19 @@ local function hints(list: { { string } })
 	rect(0, 1024, sw, 1, WHITE, 0.25)
 	local x = PX
 	for _, p in ipairs(list) do
+		local from = x
 		x += button(p[1], x, 1039) + 8
 		if p[3] then
+			button_zone(p[1], from, 1026, x - from, 54)
+			from = x
 			x += button(p[3], x, 1039) + 8
 		end
-		text(x, 1040, p[2], 22, WHITE, 0.9)
-		x += wide(p[2], 22) + 26
+		local hot = ui.mouse and mouse.y > 1026 and mouse.x >= from - 6 and mouse.x < x + wide(p[2], 22) + 6
+			and HINTS[p[3] or p[1]] ~= nil
+		text(x, 1040, p[2], 22, if hot then GOLD else WHITE, if hot then 1 else 0.9)
+		x += wide(p[2], 22)
+		button_zone(p[3] or p[1], from - 6, 1026, x - from + 12, 54)
+		x += 22
 	end
 end
 
@@ -1468,6 +1690,21 @@ end
 
 local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 	local a = if has(r, "x") then 0.35 else 1
+	local function take()
+		ui.sel[sel_key()] = r.id
+		ui.loose = true -- the list stays where it is under the pointer
+	end
+	zone(x, y, w, ROW_H, function()
+		take()
+		if r.kind ~= "n" then
+			press_row(r)
+		end
+	end)
+	local near = ui.mouse and mouse.x >= x and mouse.x < x + w and mouse.y >= math.max(y, clip_top)
+		and mouse.y < math.min(y + ROW_H, clip_end) and ui.keys == nil and ui.dialog == nil
+	if near and not hot then
+		fade(x, y, w, ROW_H, WHITE, 0.10, 0.03)
+	end
 	if hot then
 		fade(x, y, w, ROW_H, WHITE, 0.24, 0.05)
 		rect(x, y, 3, ROW_H, WHITE, 1)
@@ -1477,7 +1714,16 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 	local tx, ty = x + 22, y + 7
 	if r.kind == "n" then
 		text(tx, ty, fit(r.name, 24, 262), 24, ink, a, if hot then 1 else 0)
-		slider(r, x + 292, y + 1, 196, hot, a)
+		slider(r, x + 292, y + 1, 196, hot or near, a)
+		if not has(r, "x") and r.max > r.min then
+			local last = -1.0
+			zone(x + 292, y, 196, ROW_H, take, nil, function(part)
+				if part ~= last then
+					last = part
+					send(string.format("set\t%s\t%.5f", r.id, r.min + (r.max - r.min) * part))
+				end
+			end)
+		end
 		text(x + w - 18, ty + 1, r.value, 22, mark, a, 0, 2)
 	elseif r.kind == "a" then
 		text(tx, ty, fit(r.name, 24, 330), 24, ink, a, if hot then 1 else 0)
@@ -1488,9 +1734,16 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 		text(tx, ty, fit(r.name, 24, 262), 24, ink, a, if hot then 1 else 0)
 		local value = fit(r.value, 22, 250)
 		text(x + w - 38, ty + 1, value, 22, mark, a, 0, 2)
-		if hot then
+		if hot or near then
+			local left = x + w - 50 - wide(value, 22)
 			text(x + w - 18, ty - 1, ">", 24, WHITE, 0.8, 0, 2)
-			text(x + w - 50 - wide(value, 22), ty - 1, "<", 24, WHITE, 0.8, 0, 2)
+			text(left, ty - 1, "<", 24, WHITE, 0.8, 0, 2)
+			for _, side in ipairs({ { x + w - 38, 38, 1 }, { left - 26, 32, -1 } }) do
+				zone(side[1], y, side[2], ROW_H, function()
+					take()
+					step_row(r, side[3], if key_down(0x10) then 0 else 1)
+				end)
+			end
 		end
 	end
 end
@@ -1498,6 +1751,9 @@ end
 -- Keeps the chosen line in view; eased.
 local function scroll_to(now: number, y: number, h: number, total: number): number
 	local room = LIST_END - LIST_Y
+	if ui.loose then
+		return clamp(now, 0, math.max(0, total - room))
+	end
 	local want = clamp(now, y + h - room + 60, math.max(0, y - 90))
 	want = clamp(want, 0, math.max(0, total - room))
 	local d = want - now
@@ -1564,15 +1820,32 @@ local function panel_head(title: string)
 		if on then
 			rect(cx - 14, 161, 28, 2, WHITE, 1)
 		end
+		if ui.pick == nil then
+			zone(cx - step / 2, 112, step, 52, function()
+				go_tab(i - 1)
+			end)
+			if not on and ui.mouse and ui.dialog == nil and ui.keys == nil and math.abs(mouse.x - cx) < step / 2
+				and mouse.y >= 112 and mouse.y < 164 then
+				rect(cx - 14, 161, 28, 2, WHITE, 0.5)
+				text(cx, 166, name, 17, GREY, 1, 1, 1)
+			end
+		end
 	end
 	button("LT", PX + 10, 125)
 	button("RT", PX + PW - 44, 125)
+	button_zone("LT", PX, 112, 44, 52)
+	button_zone("RT", PX + PW - 44, 112, 44, 52)
 	rect(PX, 163, PW, 1, WHITE, 0.2)
 	local t = string.upper(title)
 	local tw = wide(t, 28, 1)
 	text(PX + PW / 2, 182, t, 28, WHITE, 1, 1, 1)
 	fade(PX + 30, 198, PW / 2 - tw / 2 - 50, 1, WHITE, 0, 0.6)
 	fade(PX + PW / 2 + tw / 2 + 20, 198, PW / 2 - tw / 2 - 50, 1, WHITE, 0.6, 0)
+end
+
+local function bare_hint(): { string }
+	local what = if kv.bare == "OFF" then "Clothes off" else "Clothes on"
+	return if ui.pad then { "LB", what, "X" } else { "N", what }
 end
 
 local function draw_list()
@@ -1588,6 +1861,7 @@ local function draw_list()
 		text(PX + PW / 2, LIST_Y + 60, if find_text ~= "" then "Nothing found" else "", 22, GREY, 1, 0, 1)
 	end
 	g.push_clip_rect(PX * U, LIST_Y * U, PW * U, (LIST_END - LIST_Y) * U)
+	clip_top, clip_end = LIST_Y, LIST_END
 	for _, it in ipairs(items) do
 		local y = LIST_Y + it.y - ui.scroll
 		if y + it.h > LIST_Y and y < LIST_END then
@@ -1602,6 +1876,7 @@ local function draw_list()
 		end
 	end
 	g.pop_clip_rect()
+	clip_top, clip_end = 0, 1080
 	scroll_bar(ui.scroll, items_h)
 	local s = note()
 	if s ~= "" then
@@ -1633,6 +1908,9 @@ local function draw_list()
 	if (kv.redo or "") ~= "" then
 		table.insert(list, { "RB", "Redo" })
 	end
+	if (kv.bare or "") ~= "" then
+		table.insert(list, bare_hint())
+	end
 	table.insert(list, { "VIEW", "Search" })
 	table.insert(list, { "MENU", "Presets" })
 	table.insert(list, { "RS", "Camera" })
@@ -1642,17 +1920,18 @@ local function draw_list()
 	hints(list)
 end
 
-local pick_scroll = 0.0
 local pick_shown: Picker? = nil
 local function draw_pick(p: Picker)
 	panel_head(p.name)
 	local total = #p.names * ROW_H
 	if pick_shown ~= p then
 		pick_shown = p
+		ui.loose = false
 		pick_scroll = clamp((p.sel - 8) * ROW_H, 0, math.max(0, total - (LIST_END - LIST_Y)))
 	end
 	pick_scroll = scroll_to(pick_scroll, (p.sel - 1) * ROW_H, ROW_H, total)
 	g.push_clip_rect(PX * U, LIST_Y * U, PW * U, (LIST_END - LIST_Y) * U)
+	clip_top, clip_end = LIST_Y, LIST_END
 	local first = math.floor(pick_scroll / ROW_H) + 1
 	for i = first, math.min(#p.names, first + math.ceil((LIST_END - LIST_Y) / ROW_H)) do
 		local y = LIST_Y + (i - 1) * ROW_H - pick_scroll
@@ -1660,16 +1939,34 @@ local function draw_pick(p: Picker)
 		if hot then
 			fade(PX, y, PW, ROW_H, WHITE, 0.24, 0.05)
 			rect(PX, y, 3, ROW_H, WHITE, 1)
+		elseif ui.mouse and mouse.x >= PX and mouse.x < PX + PW and mouse.y >= math.max(y, LIST_Y)
+			and mouse.y < math.min(y + ROW_H, LIST_END) then
+			fade(PX, y, PW, ROW_H, WHITE, 0.10, 0.03)
 		end
+		-- The first click puts it on, the second one takes it.
+		zone(PX, y, PW, ROW_H, function()
+			ui.loose = true
+			if p.sel == i then
+				mouse.asked = "accept"
+			else
+				p.sel, p.rest = i, 1
+			end
+		end)
 		text(PX + 44, y + 7, fit(p.names[i], 24, PW - 80), 24, if hot then WHITE else { 0.82, 0.82, 0.80 }, 1, if hot then 1 else 0)
 		if i == p.on then
 			rect(PX + 22, y + 17, 8, 8, GOLD, 1, 4)
 		end
 	end
 	g.pop_clip_rect()
+	clip_top, clip_end = 0, 1080
 	scroll_bar(pick_scroll, total)
 	text(PX + PW - 22, 938, string.format("%d / %d", p.sel, #p.names), 20, GREY, 1, 0, 2)
-	hints({ { "A", "Take it" }, { "B", "Leave it as it was" }, { "LT", "10 lines", "RT" }, { "RS", "Camera" } })
+	local list = { { "A", "Take it" }, { "B", "Leave it as it was" }, { "LT", "10 lines", "RT" } }
+	if (kv.bare or "") ~= "" then
+		table.insert(list, bare_hint())
+	end
+	table.insert(list, { "RS", "Camera" })
+	hints(list)
 end
 
 -- A box in the middle of what the panel leaves free. Returns its left and top edge.
@@ -1684,6 +1981,7 @@ end
 
 local function draw_dialog(d: Dialog)
 	local lines = wrap(d.text, 19, 460)
+	zones = {}
 	local x, y = box(520, 104 + #lines * 26 + #d.options * 44)
 	text(x + 260, y + 24, d.title, 28, WHITE, 1, 2, 1)
 	for i, line in ipairs(lines) do
@@ -1695,6 +1993,12 @@ local function draw_dialog(d: Dialog)
 			fade(x + 30, oy, 230, 40, WHITE, 0.02, 0.24)
 			fade(x + 260, oy, 230, 40, WHITE, 0.24, 0.02)
 		end
+		zone(x + 30, oy, 460, 42, function()
+			d.sel = i
+			mouse.asked = "accept"
+		end, function()
+			d.sel = i
+		end)
 		local ink, bold = if i == d.sel then WHITE else GREY, if i == d.sel then 1 else 0
 		if o.now then
 			text(x + 40, oy + 8, o.label, 22, ink, 1, bold)
@@ -1707,6 +2011,7 @@ local function draw_dialog(d: Dialog)
 end
 
 local function draw_keys(k: Keys)
+	zones = {}
 	local x, y = box(700, 420)
 	text(x + 350, y + 22, k.title, 26, WHITE, 1, 2, 1)
 	rect(x + 40, y + 70, 620, 46, WHITE, 0.08, 3)
@@ -1721,6 +2026,15 @@ local function draw_keys(k: Keys)
 			local kx, ky = x + 40 + (c - 1) * w, y + 136 + (r - 1) * 52
 			local hot = r == k.row and c == k.col
 			rect(kx + 3, ky, w - 6, 46, WHITE, if hot then 0.95 else 0.09, 3)
+			zone(kx, ky, w, 50, function()
+				local before = k.text
+				type_key(k, s)
+				if k.live and k.text ~= before and ui.keys == k then
+					send("find\t" .. k.text)
+				end
+			end, function()
+				k.row, k.col = r, c
+			end)
 			local label = if #s == 1 and not k.shift then string.lower(s) else s
 			local ink = if hot then DARK elseif s == "Shift" and k.shift then GOLD else WHITE
 			text(kx + w / 2, ky + 10, label, if #s == 1 then 24 else 20, ink, 1, if hot then 2 else 0, 1)
@@ -1747,7 +2061,17 @@ local function draw_names()
 	line(94, "Face", kv.face or "", kv.face_changed == "1")
 end
 
+local function draw_pointer()
+	local x, y = mouse.x, mouse.y
+	if g.draw_image("racemenu/pointer.png", x * U, y * U, 30 * U, 30 * U, 1, 1, 1, 1) == false then
+		rect(x - 4, y - 4, 9, 9, DARK, 1, 4.5)
+		rect(x - 3, y - 3, 7, 7, WHITE, 1, 3.5)
+	end
+end
+
 local function draw_menu()
+	zones = {}
+	clip_top, clip_end = 0, 1080
 	fade(0, 0, PX + PW + 20, 1080, DARK, 0.93, 0.86)
 	fade(PX + PW + 20, 0, 160, 1080, DARK, 0.86, 0)
 	if ui.pick then
@@ -1760,6 +2084,9 @@ local function draw_menu()
 		draw_keys(ui.keys)
 	elseif ui.dialog then
 		draw_dialog(ui.dialog)
+	end
+	if ui.mouse then
+		draw_pointer()
 	end
 end
 
