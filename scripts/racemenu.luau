@@ -140,33 +140,68 @@ local function has(r: Row, flag: string): boolean
 end
 
 -- What the character can do in front of the camera; racemenu.asi starts it. The dances are the game's own scenarios, by the
--- hash of their names (VISE's scenario list).
-local MOVES: { { string } } = {
+-- hash of their names (VISE's scenario list), with the clip of each for where a scenario does not start; "*" is her or him.
+-- The gestures are clips of hers: everyday ones that bring a hand or an arm to her chest, measured on her body with the pose
+-- of every clip (test/gesture-check), so that what her hands push can be seen.
+type Move = { any }
+local STAND, TALK = "ambient@scenarios@stand@%s@average@base", "gameplay@gestures@amb@female@%s@standing"
+local ALL_MOVES: { Move } = {
 	{ "Stand still", "still" },
 	{ "Walk", "walk" },
 	{ "Run", "run" },
 	{ "Sprint", "sprint" },
-	{ "Hip-Hop, easy", "0x24B4D1A8" },
-	{ "Hip-Hop", "0x2D4B22B4" },
-	{ "Hip-Hop, wild", "0xA9227024" },
-	{ "Latin, easy", "0x77B9DB1C" },
-	{ "Latin", "0x562CB17D" },
-	{ "Latin, wild", "0xC8C29E86" },
-	{ "Techno, easy", "0x431C74E2" },
-	{ "Techno", "0x7785B0CE" },
-	{ "Techno, wild", "0xAF92DD46" },
-	{ "Techno, hands up", "0xC3ED327F" },
-	{ "Rock, easy", "0x34958448" },
-	{ "Rock", "0x6BDDE801" },
-	{ "Rock, wild", "0x7801796B" },
-	{ "Drunk dancing", "0x49BEC0A6" },
-	{ "Stretch", "0x65591ABB" },
-	{ "Stretch the arms", "0xD9FB3C93" },
+	{ "Hip-Hop, easy", 0x24B4D1A8, "dance@hiphop@low@*" },
+	{ "Hip-Hop", 0x2D4B22B4, "dance@hiphop@med@*" },
+	{ "Hip-Hop, wild", 0xA9227024, "dance@hiphop@high@*" },
+	{ "Latin, easy", 0x77B9DB1C, "dance@latin@low@*" },
+	{ "Latin", 0x562CB17D, "dance@latin@med@*" },
+	{ "Latin, wild", 0xC8C29E86, "dance@latin@high@*" },
+	{ "Techno, easy", 0x431C74E2, "dance@techno@low@*" },
+	{ "Techno", 0x7785B0CE, "dance@techno@med@*" },
+	{ "Techno, wild", 0xAF92DD46, "dance@techno@high@*" },
+	{ "Techno, hands up", 0xC3ED327F, "dance@techno@handsinair@high@*" },
+	{ "Rock, easy", 0x34958448, "dance@rock@low@*" },
+	{ "Rock", 0x6BDDE801, "dance@rock@med@*" },
+	{ "Rock, wild", 0x7801796B, "dance@rock@high@*" },
+	{ "Drunk dancing", 0x49BEC0A6, "dance@drunk@med@*" },
+	{ "Stretch", 0x65591ABB, "stretch@*" },
+	{ "Stretch the arms", 0xD9FB3C93, "stretch@arms@*" },
+	{ "Arms crossed", 0, "armscrossed@*" },
+	{ "Hand on her chest", 0, "neutral@shouter@karen", "k_neg_touchchest_frontmid_r_001" },
+	{ "Hand on her chest, upset", 0, "street@aggro@s4s", "s4s_neg_touchchest_frontmid_r_001" },
+	{ "Who, me?", 0, "common", "f_rel_pointself_frontmid_r_003" },
+	{ "Not me!", 0, "common", "f_neg_pointself_frontmid_lr_001" },
+	{ "Shrug, hands on her chest", 0, "neutral", "fnu_con_shrug_touchchest_lr_002" },
+	{ "Taken aback", 0, "common@silent", "f_shock_lookaway_frontmid_r_001" },
+	{ "Big laugh", 0, "neutral@shouter@karen", "k_neg_chuckle_frontmid_lr_001" },
+	{ "Cheering", 0, "cheer@*" },
+	{ "Worried", 0, "stressed@*" },
+	{ "Not feeling well", 0, "ill@*" },
+	{ "Looking something over", 0, "inspect@*" },
 }
+local MOVES = ALL_MOVES -- those of the lead: see set_lead_moves
+
+local function set_lead_moves(lead: string)
+	MOVES = {}
+	for _, m in ipairs(ALL_MOVES) do
+		if m[2] ~= 0 or lead == "Lucia" then
+			table.insert(MOVES, m)
+		end
+	end
+end
+
+-- "still", or: scenario, dictionary, clip and the name for the log.
+local function move_words(m: Move, lead: string): string
+	if type(m[2]) == "string" then
+		return m[2]
+	end
+	local dict = if m[4] then string.format(TALK, m[3]) else string.format(STAND, (string.gsub(m[3], "%*", if lead == "Lucia" then "female_a" else "male_a")))
+	return string.format("0x%08x %08x %08x\t%s", m[2], vise.joaat(dict) % 4294967296, vise.joaat(m[4] or "base") % 4294967296, m[1])
+end
 local MOVE_ROW = "move"
 local LIGHT_ROW = "light"
 local OWN_ROWS = { -- in the order they are put in, each above the last
-	{ id = MOVE_ROW, name = "Animation", kind = "m", words = "body preview animation dance dancing walk walking run running stretch" },
+	{ id = MOVE_ROW, name = "Animation", kind = "m", words = "body preview animation dance dancing walk walking run running stretch gesture arms crossed hand chest laugh" },
 	{ id = LIGHT_ROW, name = "Light", kind = "l", words = "body preview light lamp dark night bright camera" },
 }
 
@@ -1013,6 +1048,7 @@ local function on_open()
 	mouse.turning, mouse.asked, mouse.real, mouse.asked_real = false, nil, false, false
 	pad.on, pad.buttons, pad.new, pad.axes = false, 0, 0, {}
 	ui.move = 1
+	set_lead_moves(kv.lead or "")
 	Outfit.camera, Outfit.mask_of = false, ""
 	fresh_buttons()
 	-- The camera waits for the first picture of the menu (see tick).
@@ -1637,7 +1673,7 @@ end
 local function set_move(n: number)
 	if n ~= ui.move then
 		ui.move = n
-		vise.events.emit("racemenu.move", { c = MOVES[n][2] })
+		vise.events.emit("racemenu.move", { c = move_words(MOVES[n], kv.lead or "") })
 	end
 end
 

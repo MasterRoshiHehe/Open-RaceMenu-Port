@@ -3,7 +3,8 @@
  * Protection: ENTITY::SET_ENTITY_INVINCIBLE, taken back when the menu closes, also when its script has stopped.
  * (PLAYER::SET_PLAYER_INVINCIBLE is something else in Leonida: it forces the fighting pose.)
  *
- * Moves: dances are scenarios of the game. Walking and running is the game's own walk to a place far ahead. To stay
+ * Moves: dances are scenarios of the game, or, where a scenario does not start, its clip; gestures are clips of the
+ * game (a dictionary and a clip in it, played over and over). Walking and running is the game's own walk to a place far ahead. To stay
  * in front of the camera she is held in place: frozen; if her legs do not move then, put back on every frame; if they
  * do not move then either, she really walks and is put back after a while. What works is kept for the next time.
  */
@@ -24,14 +25,20 @@
 #define N_SET_HEADING          0xBA3B9AE430D463F9ull /* (entity, f32) */
 #define N_FREEZE               0x294E68AB82610485ull /* (entity, on) */
 #define N_CLEAR_TASKS          0x834CDF67555CB075ull /* (ped, b, b), at once */
-#define N_SCENARIO             0xEDD6EAB0ADB4ABC9ull /* (ped, u32, ms, enter, u32, heading, b) */
 #define N_SCENARIO_AT           0xCB50C32EB2E09E03ull /* (ped, u32, vec3, heading, ms, sit, put there, u32, f32, b) */
 #define N_IN_SCENARIO          0x7D37D33C55ECA06Bull /* (ped, b) -> b */
 #define N_GO                   0xB0E190742894A84Bull /* (ped, 80 bytes) */
+#define N_DICT_THERE           0xF280EAF2AC80BB34ull /* (u32) -> b: the game has such a dictionary of clips */
+#define N_DICT_LOAD            0xCDE06B4B579D5D52ull /* (u32) */
+#define N_DICT_LOADED          0xFF64BF35D8009017ull /* (u32) -> b */
+#define N_DICT_FREE            0xAC5CC2B9B89CEBAFull /* (u32) */
+#define N_CLIP                 0xB818030E885E113Aull /* (entity, block of 0x90 bytes) */
+#define N_IN_CLIP              0x593B6EB7211B62A3ull /* (entity, dictionary, clip, 1) -> b */
 
 typedef struct { uint64_t lo, hi; } ent_t;
 typedef struct { float x, y, z; } v3;
-enum { STILL, DANCE, WALK };
+enum { STILL, DANCE, WALK, CLIP };
+enum { LOADING, STARTED, GOES, FAILED }; /* a clip */
 enum { FROZEN = 1, PUT_BACK, REALLY };
 
 static const vise_host_api_v1 *g_host;
@@ -41,8 +48,11 @@ void (*her_says)(const char *);
 static struct {
     ent_t safe;                     /* who cannot be hurt now */
     ULONGLONG again;
-    int mode, way, known, told, second;
+    int mode, way, known, told, tries;
     uint32_t scenario;
+    uint32_t dict, clip, held;      /* held: the dictionary that was asked for */
+    int step;                       /* of the clip */
+    char name[40];
     ent_t ped;                      /* who moves */
     float ratio, heading;
     v3 at, last;                    /* where she stood, and where she was a moment ago */
@@ -138,24 +148,119 @@ static void start_way(int way)
     h.feet = 0;
 }
 
+static void hash_call(uint64_t native, uint32_t x) { call_t k; begin(&k); u(&k, x); go(&k, native); }
+static int hash_asks(uint64_t native, uint32_t x) { call_t k; begin(&k); u(&k, x); return go(&k, native) && k.c.return_count && k.c.returns[0] & 0xFF; }
+
+static void let_go(void)
+{
+    if (h.held) hash_call(N_DICT_FREE, h.held);
+    h.held = 0;
+}
+
+static void start_dance(void)
+{
+    call_t k;
+    h.tries++;
+    h.since = GetTickCount64();
+    /* At a place, and she is put there. The native without a place started none in the game. */
+    begin(&k);
+    e(&k, h.ped); u(&k, h.scenario); v(&k, h.at); f(&k, h.heading); u(&k, (uint32_t)-1); u(&k, 0); u(&k, 1); u(&k, 0); f(&k, -1); u(&k, 0);
+    go(&k, N_SCENARIO_AT);
+}
+
+static void start_clip(void)
+{
+    h.mode = CLIP;
+    h.step = LOADING;
+    h.since = GetTickCount64();
+    if (!hash_asks(N_DICT_THERE, h.dict)) {
+        h.step = FAILED;
+        say("%s: the game has no such clips (%08X)", h.name, h.dict);
+        if (her_says) her_says("The game has no such animation for this character.");
+        return;
+    }
+    h.held = h.dict;
+    hash_call(N_DICT_LOAD, h.dict);
+}
+
+/* The clip itself, once its dictionary is there. */
+static void play_clip(void)
+{
+    static _Alignas(16) unsigned char room[8 + 0x90];
+    uint32_t *w = (uint32_t *)(room + 8); /* 8 past 16, as the game's scripts have it; the game reads 0x90 bytes */
+    float one = 1, blend = 0.3f, none = -1;
+    call_t k;
+    memset(room, 0, sizeof room);
+    w[2] = h.dict;
+    w[3] = h.clip;
+    memcpy(&w[5], &one, 4);         /* speed */
+    memcpy(&w[6], &one, 4);         /* weight */
+    memcpy(&w[8], &blend, 4);
+    memcpy(&w[9], &blend, 4);
+    w[10] = (uint32_t)-1;           /* no end */
+    w[14] = 1;                      /* over and over */
+    memcpy(&w[20], &none, 4);
+    begin(&k);
+    e(&k, h.ped);
+    u(&k, (uint64_t)(uintptr_t)w);
+    go(&k, N_CLIP);
+}
+
+static int in_clip(void)
+{
+    call_t k;
+    begin(&k); e(&k, h.ped); u(&k, h.dict); u(&k, h.clip); u(&k, 1);
+    return go(&k, N_IN_CLIP) && k.c.return_count && k.c.returns[0] & 0xFF;
+}
+
+static void clipping(ULONGLONG now)
+{
+    ULONGLONG t = now - h.since;
+    if (h.step == LOADING) {
+        if (hash_asks(N_DICT_LOADED, h.dict)) {
+            play_clip();
+            h.step = STARTED;
+            h.since = now;
+        } else if (t > 6000) {
+            h.step = FAILED;
+            say("%s: its clips did not load", h.name);
+            if (her_says) her_says("This one did not load. Try it again.");
+        }
+    } else if (h.step == STARTED) {
+        if (in_clip()) {
+            h.step = GOES;
+            say("%s goes (clip %08X of %08X)", h.name, h.clip, h.dict);
+        } else if (t > 1500) {
+            h.step = FAILED;
+            say("%s: the clip did not start", h.name);
+            if (her_says) her_says("This one does not start here. Try another, or a place with more room.");
+        }
+    } else if (h.step == GOES && apart(where(h.ped), h.at) > 0.4f) put(h.ped, h.at); /* some take a step */
+}
+
 static void stop_move(int freeze)
 {
     if (h.mode == STILL) return;
+    if (h.mode != WALK) say("%s ends", h.name);
     h.mode = STILL;
-    if (!there(h.ped)) return;
+    if (!there(h.ped)) { let_go(); return; }
     clear_tasks(h.ped);
     if (apart(where(h.ped), h.at) > 0.25f) put(h.ped, h.at);
     turn(h.ped, h.heading);
     on_off(N_FREEZE, h.ped, freeze);
+    let_go();
 }
 
 void her_move(const char *what)
 {
     ent_t p;
-    unsigned long scenario = what[0] == '0' ? strtoul(what, NULL, 16) : 0;
+    unsigned int scenario = 0, dict = 0, clip = 0;
+    int moves = sscanf(what, "0x%x %x %x", &scenario, &dict, &clip); /* 0 for a scenario that is none: only the clip */
+    const char *name = strrchr(what, '\t');
     float ratio = !strcmp(what, "walk") ? 1 : !strcmp(what, "run") ? 2 : !strcmp(what, "sprint") ? 3 : 0;
     if (!g_host) return;
-    if (!scenario && ratio == 0) { stop_move(1); return; }
+    if (moves < 3 || !clip) dict = clip = 0;
+    if (!scenario && !clip && ratio == 0) { stop_move(1); return; }
     p = player();
     if (!there(p)) return;
     if (h.mode == STILL || !same(p, h.ped)) {
@@ -166,19 +271,19 @@ void her_move(const char *what)
         clear_tasks(p);
         if (apart(where(p), h.at) > 0.25f) put(p, h.at);
         turn(p, h.heading);
+        let_go();
     }
-    h.told = h.second = 0;
-    h.scenario = (uint32_t)scenario;
-    if (scenario) {
-        call_t k;
-        h.mode = DANCE;
+    h.told = h.tries = 0;
+    h.scenario = scenario;
+    h.dict = dict;
+    h.clip = clip;
+    snprintf(h.name, sizeof h.name, "%s", name ? name + 1 : what);
+    if (scenario || clip) {
         on_off(N_FREEZE, p, 0);
         clear_tasks(p);
-        begin(&k);
-        e(&k, p); u(&k, (uint32_t)scenario); u(&k, (uint32_t)-1); u(&k, 1); u(&k, 0); f(&k, h.heading); u(&k, 0);
-        go(&k, N_SCENARIO);
-        h.since = GetTickCount64();
-        say("move 0x%08lX%s", scenario, k.ok ? "" : ": the game did not take it");
+        say("%s asked for", h.name);
+        if (scenario) { h.mode = DANCE; start_dance(); }
+        else start_clip();
         return;
     }
     h.mode = WALK;
@@ -268,24 +373,24 @@ void her_tick(int open)
         h.again = now + 1000;
         on_off(N_INVINCIBLE, p, 1);
     }
-    if (h.mode != STILL && !same(p, h.ped)) { h.mode = STILL; return; }
+    if (h.mode != STILL && !same(p, h.ped)) { h.mode = STILL; let_go(); return; }
     if (h.mode == WALK) walking(now);
+    if (h.mode == CLIP) clipping(now);
     if (h.mode == DANCE && !h.told && now - h.since > 2000) {
         call_t k;
         begin(&k); e(&k, p); u(&k, 0);
         if (!go(&k, N_IN_SCENARIO) || k.c.returns[0] & 0xFF) {
             h.told = 1;
-            say("the dance goes, way %d", h.second + 1);
-        } else if (!h.second) {     /* the other native for it: at a place, and she is put there */
-            h.second = 1;
-            h.since = now;
+            say("%s goes (scenario %08X, try %d)", h.name, h.scenario, h.tries);
+        } else if (h.tries < 2) {   /* the first time only loads it, at times */
             clear_tasks(p);
-            begin(&k);
-            e(&k, p); u(&k, h.scenario); v(&k, h.at); f(&k, h.heading); u(&k, (uint32_t)-1); u(&k, 0); u(&k, 1); u(&k, 0); f(&k, -1); u(&k, 0);
-            go(&k, N_SCENARIO_AT);
+            start_dance();
+        } else if (h.clip) {
+            clear_tasks(p);
+            start_clip();
         } else {
             h.told = 1;
-            say("the dance did not start either way");
+            say("%s: the scenario did not start", h.name);
             if (her_says) her_says("This one does not start here. Try another, or a place with more room.");
         }
     }
