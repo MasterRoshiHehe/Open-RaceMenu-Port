@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.7.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.7.1: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
 -- work in it at any time, whatever the game itself is played with. The sliders are vi_body.asi's (the CBBE body mod);
@@ -231,12 +231,15 @@ type Picker = { id: string, name: string, numbers: { number }, names: { string }
 	pics: { [string]: Pic }, have: number, asked: number, -- asked: until when to wait for them before drawing
 	find: string, show: { number }, -- the lines that the search leaves
 	kinds: { string }, kind: { number }, only: number, -- what the lines can be, what each is (0: neither), what is shown (0: all)
+	quiet: boolean, -- the line was chosen by a search, not by the player: it is not put on yet
 	unfit: { [number]: boolean } } -- found not to fit while the pictures were made
 type Pic = { file: string, col: number, row: number, cols: number, rows: number }
 -- Pictures being made: vi_body puts on one line after the other, racemenu.asi takes the picture.
 type Make = { list: { number }, i: number, t: number, step: string, settle: number, shot: string, high: number, least: number, most: number,
 	made: number, missed: number, unfit: number, row: number, began: number, reply: string }
-type Keys = { title: string, text: string, row: number, col: number, shift: boolean, live: boolean, change: ((string) -> ())?,
+type Keys = { title: string, text: string, row: number, col: number, shift: boolean, live: boolean,
+	inline: boolean, -- typed into the search field with a real keyboard, and the page below goes on
+	change: ((string) -> ())?,
 	done: (string) -> (), back: () -> () }
 
 local ui = {
@@ -262,7 +265,8 @@ local ui = {
 	light = 1,
 	move = 1, -- what the character does, a line of MOVES
 	mouse = false, -- the pointer is shown: the mouse was used last
-	loose = false, -- the list was moved with the wheel and does not follow the chosen row
+	loose = false, -- the list was moved with the wheel or its bar and does not follow the chosen row
+	grab = 0.0, -- where on its handle the scroll bar was taken
 	drawn = false, -- the open menu has been on the screen
 	undrawn = 0.0, -- seconds since it was last drawn
 	draw_error = "", -- why the last drawing failed
@@ -290,6 +294,11 @@ local function chosen(): (Row?, number)
 		end
 	end
 	return rows[1], if #rows > 0 then 1 else 0
+end
+
+-- A box, or the keyboard on the screen, is over the page.
+local function covered(): boolean
+	return ui.dialog ~= nil or (ui.keys ~= nil and not ui.keys.inline)
 end
 
 local function choose_row(i: number)
@@ -321,6 +330,7 @@ local BINDS: { [string]: Bind } = {
 	bare = { pad = {}, keys = {}, letters = { 0x4E } }, -- N; on the controller L1 + the button of "reset"
 	move = { pad = {}, keys = {}, letters = { 0x4D } }, -- M; on the controller L1 + the button of "undo"
 	capitals = { pad = { "LB" }, keys = {} },
+	rub = { pad = {}, keys = { 0x08 } }, -- Backspace
 }
 
 -- Mouse and keyboard, from racemenu.asi while the menu is open: it keeps them from the game, and VISE does not see them then.
@@ -962,7 +972,7 @@ end)
 
 local function new_picker(id: string, name: string): Picker
 	return { id = id, name = name, numbers = {}, names = {}, sel = 1, on = 1, start = 1, rest = 0,
-		key = "", marks = {}, pics = {}, have = 0, asked = 0, find = "", show = {}, kinds = {}, kind = {}, only = 0, unfit = {} }
+		key = "", marks = {}, pics = {}, have = 0, asked = 0, find = "", show = {}, kinds = {}, kind = {}, only = 0, unfit = {}, quiet = false }
 end
 
 -- Leaves the lines that have every word of the text, and are of the chosen kind.
@@ -971,6 +981,7 @@ local function search_in(p: Picker, text: string)
 	local words = string.split(string.lower(text), " ")
 	for i, name in ipairs(p.names) do
 		local low = string.lower(name .. " " .. (p.kinds[p.kind[i]] or ""))
+		low ..= " " .. string.gsub(low, "[%-%.']", " ") -- "bae luxe" finds Bae-Luxe
 		local all = (p.only == 0 or p.kind[i] == p.only) and not p.unfit[i]
 		for _, w in ipairs(words) do
 			all = all and string.find(low, w, 1, true) ~= nil
@@ -983,6 +994,7 @@ local function search_in(p: Picker, text: string)
 		p.sel = p.show[1]
 	end
 	p.rest = 0
+	p.quiet = ui.keys ~= nil
 	ui.loose = false
 end
 
@@ -1085,8 +1097,8 @@ local KEYBOARD = {
 	{ "Shift", "Space", "Delete", "Done" },
 }
 
-local function ask_text(title: string, start: string, live: boolean, done: (string) -> (), back: () -> (), change: ((string) -> ())?)
-	ui.keys = { title = title, text = start, row = 2, col = 1, shift = true, live = live, done = done, back = back, change = change }
+local function ask_text(title: string, start: string, live: boolean, done: (string) -> (), back: () -> (), change: ((string) -> ())?, inline: boolean?)
+	ui.keys = { title = title, text = start, row = 2, col = 1, shift = not inline, live = live, inline = inline == true, done = done, back = back, change = change }
 	fresh_buttons()
 end
 
@@ -1106,17 +1118,31 @@ local function go_tab(n: number)
 	end
 	ui.tab = n % #tabs
 	ui.shot = nil
+	ui.keys = nil
 	ui.scroll = 0
 	kv.find = ""
 	send("tab\t" .. ui.tab)
 end
 
+-- Typing for the page that is up: the controller gets a keyboard on the screen, a real keyboard writes into the field.
 local function find()
-	ask_text("Search", kv.find or "", true, function(text)
-		send("find\t" .. text)
-	end, function()
-		send("find\t")
-	end)
+	local p = ui.pick
+	if p then
+		ask_text("Search: " .. p.name, p.find, true, function()
+			p.quiet, p.rest = false, 0
+		end, function()
+			search_in(p, "")
+			p.quiet = false
+		end, function(text)
+			search_in(p, text)
+		end, not ui.pad)
+	else
+		ask_text("Search", kv.find or "", true, function(text)
+			send("find\t" .. text)
+		end, function()
+			send("find\t")
+		end, nil, not ui.pad)
+	end
 end
 
 local function name_and(title: string, run: (string) -> ())
@@ -1510,6 +1536,7 @@ local function pick_page(p: Picker, dt: number)
 		p.sel = p.show[clamp(at, 1, n)]
 	end
 	p.rest = if p.sel ~= before then 0 else p.rest + dt
+	p.quiet = p.quiet and p.sel == before
 	local function put(i: number)
 		if p.on ~= i then
 			p.on = i
@@ -1535,17 +1562,13 @@ local function pick_page(p: Picker, dt: number)
 			shut()
 		end
 	elseif hits.find then
-		ask_text("Search: " .. p.name, p.find, true, nothing, function()
-			search_in(p, "")
-		end, function(text)
-			search_in(p, text)
-		end)
+		find()
 	elseif hits.redo and #p.kinds > 0 then
 		p.only = (p.only + 1) % (#p.kinds + 1)
 		search_in(p, p.find)
 	elseif hits.reset and p.key ~= "" then
 		ask_pictures(p)
-	elseif p.rest > 0.3 and n > 0 then
+	elseif p.rest > 0.3 and n > 0 and not p.quiet then
 		put(p.sel) -- resting on a line shows it on the character
 	end
 end
@@ -1575,7 +1598,7 @@ local function add_letter(k: Keys, c: string)
 end
 local function rub_letter(k: Keys)
 	k.text = if #k.text > 0 then shorter(k.text) else ""
-	k.shift = k.text == ""
+	k.shift = k.text == "" and not k.inline
 end
 local function keys_done(k: Keys)
 	ui.keys = nil
@@ -1610,8 +1633,18 @@ local function keys_page(k: Keys, dt: number)
 	local function done()
 		keys_done(k)
 	end
+	if k.inline and ui.pad and (hits.left or hits.right or hits.up or hits.down or hits.accept or hits.reset or hits.undo) then
+		k.inline = false -- the controller was taken up: it needs the keyboard on the screen
+		fresh_buttons()
+	end
 	local line = KEYBOARD[k.row]
-	if pressed("left", 0.12, dt) then
+	if k.inline then
+		-- Up and down stay with the list; left and right would change a slider.
+		for _, side in ipairs({ "left", "right" }) do
+			held[side] = if held[side] then -1 else nil
+			hits[side] = false
+		end
+	elseif pressed("left", 0.12, dt) then
 		k.col = (k.col - 2) % #line + 1
 	elseif pressed("right", 0.12, dt) then
 		k.col = k.col % #line + 1
@@ -1629,10 +1662,18 @@ local function keys_page(k: Keys, dt: number)
 			ui.pad = false
 		end
 	end
+	for n = 0, 9 do
+		if key_hit(0x60 + n) then -- the numbers beside the letters
+			add(tostring(n))
+		end
+	end
+	if (key_hit(0xBD) or key_hit(0x6D)) and k.text ~= "" then
+		add("-")
+	end
 	if key_hit(0x20) and k.text ~= "" then
 		add(" ")
 	end
-	if key_hit(0x08) then
+	if pressed("rub", 0.05, dt) then
 		rub()
 	end
 	if pressed("reset", 0.1, dt) then
@@ -1661,15 +1702,17 @@ end
 -- The mouse ---------------------------------------------------------------------
 
 -- A place on the screen that can be clicked. The drawing lists them anew each time, what lies on top last.
-type Zone = { x: number, y: number, w: number, h: number, click: (() -> ())?, over: (() -> ())?, drag: ((number) -> ())? }
+type Zone = { x: number, y: number, w: number, h: number, click: (() -> ())?, over: (() -> ())?, drag: ((number) -> ())?,
+	fall: ((number) -> ())? } -- like drag, with the pointer's height
 local zones: { Zone } = {}
 local clip_top, clip_end = 0, 1080 -- where the list that is being drawn can be seen
 local dragged: Zone? = nil
 
-local function zone(x: number, y: number, w: number, h: number, click: (() -> ())?, over: (() -> ())?, drag: ((number) -> ())?)
+local function zone(x: number, y: number, w: number, h: number, click: (() -> ())?, over: (() -> ())?, drag: ((number) -> ())?,
+	fall: ((number) -> ())?)
 	local top, foot = math.max(y, clip_top), math.min(y + h, clip_end)
 	if foot > top then
-		table.insert(zones, { x = x, y = top, w = w, h = foot - top, click = click, over = over, drag = drag })
+		table.insert(zones, { x = x, y = top, w = w, h = foot - top, click = click, over = over, drag = drag, fall = fall })
 	end
 end
 
@@ -1686,6 +1729,7 @@ local function under(): Zone?
 end
 
 local PX, PW = 48, 600 -- the panel's left edge and width
+local FIND_Y = 226 -- the search field
 local pick_scroll = 0.0
 
 local function mouse_tick()
@@ -1699,13 +1743,18 @@ local function mouse_tick()
 	local new = bit32.band(mouse.down, bit32.bnot(mouse.was))
 	mouse.was = mouse.down
 	local z = under()
-	local beside = mouse.x > PX + PW + 20 and mouse.y < 1024 and (z == nil or z.click == nil)
+	local beside = mouse.x > PX + PW + 32 and mouse.y < 1024 and (z == nil or z.click == nil)
 	if new ~= 0 then
 		ui.mouse, ui.pad = true, false
-		if beside and ui.keys == nil and ui.dialog == nil and ui.make == nil then
+		local k = ui.keys
+		if k and k.inline and mouse.y < 1024 and not (mouse.x < PX + PW and mouse.y >= FIND_Y and mouse.y < FIND_Y + 42) then
+			ui.keys = nil -- a click anywhere else ends typing, and does what it does
+			k.done(k.text)
+		end
+		if beside and not covered() and ui.make == nil then
 			mouse.turning = true
 		elseif z and bit(new, 1) then
-			if z.drag then
+			if z.drag or z.fall then
 				dragged = z
 			end
 			if z.click then
@@ -1717,13 +1766,15 @@ local function mouse_tick()
 		mouse.turning, dragged = false, nil
 	elseif dragged and dragged.drag then
 		dragged.drag(clamp((mouse.x - dragged.x) / dragged.w, 0, 1))
+	elseif dragged and dragged.fall then
+		dragged.fall(mouse.y)
 	end
 	if z and z.over and (mouse.dx ~= 0 or mouse.dy ~= 0) then
 		z.over()
 	end
-	if mouse.wheel ~= 0 and ui.keys == nil and ui.dialog == nil and ui.make == nil then
+	if mouse.wheel ~= 0 and not covered() and ui.make == nil then
 		local notches = mouse.wheel / 120
-		if ui.mouse and mouse.x > PX + PW + 20 then
+		if ui.mouse and mouse.x > PX + PW + 32 then
 			scene.zoom = clamp(scene.zoom * math.exp(-notches * 0.12), 0.45, 1.9)
 		else
 			ui.loose = true
@@ -1901,17 +1952,20 @@ local function tick(dt: number)
 
 	mouse_tick()
 	read_buttons(dt)
-	local page: any = ui.keys or ui.dialog or ui.pick
-	if page == nil then
-		list_page(dt)
-	elseif ui.keys then
-		keys_page(ui.keys, dt)
+	local typing = ui.keys
+	if typing then
+		keys_page(typing, dt)
+	end
+	if typing and not (typing.inline and ui.keys == typing) then
+		-- the keyboard had this tick
 	elseif ui.dialog then
 		dialog_page(ui.dialog, dt)
 	elseif ui.pick and ui.make then
 		make_page(ui.pick, ui.make, dt)
 	elseif ui.pick then
 		pick_page(ui.pick, dt)
+	else
+		list_page(dt)
 	end
 	if ui.keys == nil and ui.make == nil then
 		if hits.light then
@@ -2101,7 +2155,7 @@ local function button(name: string, x: number, y: number): number
 	return w
 end
 
-local LIST_Y, LIST_END = 236, 926
+local LIST_Y, LIST_END = 284, 926
 
 -- The button a hint stands for, by the name it is drawn under.
 local HINTS: { [string]: string } = { A = "accept", B = "back", X = "reset", Y = "undo", RB = "redo", LT = "prev", RT = "next",
@@ -2169,7 +2223,7 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 		end
 	end)
 	local near = ui.mouse and mouse.x >= x and mouse.x < x + w and mouse.y >= math.max(y, clip_top)
-		and mouse.y < math.min(y + ROW_H, clip_end) and ui.keys == nil and ui.dialog == nil
+		and mouse.y < math.min(y + ROW_H, clip_end) and not covered()
 	if near and not hot then
 		fade(x, y, w, ROW_H, WHITE, 0.10, 0.03)
 	end
@@ -2228,12 +2282,71 @@ local function scroll_to(now: number, y: number, h: number, total: number): numb
 	return if math.abs(d) < 0.5 then want else now + d * 0.25
 end
 
-local function scroll_bar(at: number, total: number)
+-- The bar beside a list: a click brings the list there, and the handle can be pulled.
+local function scroll_bar(at: number, total: number, put: (number) -> ())
 	local room = LIST_END - LIST_Y
-	if total > room then
-		local h = math.max(30, room * room / total)
-		rect(PX + PW + 6, LIST_Y, 3, room, WHITE, 0.12, 1.5)
-		rect(PX + PW + 6, LIST_Y + (room - h) * at / (total - room), 3, h, WHITE, 0.6, 1.5)
+	if total <= room then
+		return
+	end
+	local h = math.max(56, room * room / total)
+	local top = LIST_Y + (room - h) * clamp(at / (total - room), 0, 1)
+	local x = PX + PW + 8
+	local pulled = dragged ~= nil and dragged.fall ~= nil
+	local near = pulled or (ui.mouse and not covered() and mouse.x >= PX + PW and mouse.x < PX + PW + 32
+		and mouse.y >= LIST_Y and mouse.y < LIST_END)
+	rect(x, LIST_Y, 14, room, WHITE, if near then 0.18 else 0.12, 4)
+	rect(x, top, 14, h, if pulled then GOLD else WHITE, if near then 0.95 else 0.6, 4)
+	zone(PX + PW, LIST_Y, 32, room, function()
+		ui.grab = if mouse.y >= top and mouse.y < top + h then mouse.y - top else h / 2
+	end, nil, nil, function(y)
+		ui.loose = true
+		put(clamp((y - ui.grab - LIST_Y) / (room - h), 0, 1) * (total - room))
+	end)
+end
+
+-- The search field over a list: always there, to be clicked and typed into.
+local function find_field(now: string, hint: string)
+	local k = ui.keys
+	local on = k ~= nil and k.inline
+	local y, h = FIND_Y, 42
+	local near = ui.mouse and not covered() and mouse.x >= PX and mouse.x < PX + PW and mouse.y >= y and mouse.y < y + h
+	rect(PX, y, PW, h, WHITE, if on then 0.14 elseif near then 0.11 else 0.07, 4)
+	g.draw_rect_outline(PX * U, y * U, PW * U, h * U, (if on then GOLD else WHITE)[1], (if on then GOLD else WHITE)[2],
+		(if on then GOLD else WHITE)[3], if on then 0.9 elseif near then 0.5 else 0.25, 4 * U, 1.5 * U)
+	-- A magnifying glass.
+	g.draw_rect_outline((PX + 17) * U, (y + 11) * U, 14 * U, 14 * U, GREY[1], GREY[2], GREY[3], 1, 7 * U, 2 * U)
+	g.draw_line((PX + 29) * U, (y + 23) * U, (PX + 35) * U, (y + 29) * U, GREY[1], GREY[2], GREY[3], 1, 2.4 * U)
+	zone(PX, y, PW, h, function()
+		if not on then
+			mouse.asked = "find"
+		end
+	end)
+	local tx = PX + 46
+	if now ~= "" then
+		text(tx, y + 8, now, 24, WHITE, 1)
+	elseif not on then
+		text(tx, y + 9, hint, 22, GREY, 0.9)
+	end
+	if on and vise.time.clock() % 1 < 0.6 then
+		rect(tx + (if now ~= "" then wide(now, 24) else 0) + 2, y + 8, 2, 26, WHITE, 0.95)
+	end
+	if now ~= "" then
+		local cx, cy = PX + PW - 24, y + h / 2
+		local hot = near and mouse.x >= PX + PW - 48
+		for _, side in ipairs({ -1, 1 }) do
+			g.draw_line((cx - 6) * U, (cy - 6 * side) * U, (cx + 6) * U, (cy + 6 * side) * U, WHITE[1], WHITE[2], WHITE[3], if hot then 1 else 0.6, 2.2 * U)
+		end
+		zone(PX + PW - 48, y, 48, h, function()
+			ui.keys = nil
+			if ui.pick then
+				search_in(ui.pick, "")
+				ui.pick.quiet = false
+			else
+				send("find\t")
+			end
+		end)
+	elseif not on then
+		button("VIEW", PX + PW - (if ui.pad then 72 else 40), y + 8)
 	end
 end
 
@@ -2292,7 +2405,7 @@ local function panel_head(title: string)
 			zone(cx - step / 2, 112, step, 52, function()
 				go_tab(i - 1)
 			end)
-			if not on and ui.mouse and ui.dialog == nil and ui.keys == nil and math.abs(mouse.x - cx) < step / 2
+			if not on and ui.mouse and not covered() and math.abs(mouse.x - cx) < step / 2
 				and mouse.y >= 112 and mouse.y < 164 then
 				rect(cx - 14, 161, 28, 2, WHITE, 0.5)
 				text(cx, 166, name, 17, GREY, 1, 1, 1)
@@ -2322,7 +2435,8 @@ end
 
 local function draw_list()
 	local find_text = kv.find or ""
-	panel_head(if find_text ~= "" then "Search: " .. find_text else tabs[ui.tab + 1] or "")
+	panel_head(if find_text ~= "" then "Search" else tabs[ui.tab + 1] or "")
+	find_field(if ui.keys and ui.keys.live and ui.pick == nil then ui.keys.text else find_text, "Search everything")
 	local r = chosen()
 	for _, it in ipairs(items) do
 		if it.row and r and it.row.id == r.id then
@@ -2349,15 +2463,20 @@ local function draw_list()
 	end
 	g.pop_clip_rect()
 	clip_top, clip_end = 0, 1080
-	scroll_bar(ui.scroll, items_h)
+	scroll_bar(ui.scroll, items_h, function(to)
+		ui.scroll = to
+	end)
 	local s = note()
 	if s ~= "" then
 		for i, line in ipairs(wrap(s, 21, PW - 44)) do
 			text(PX + 22, 938 + (i - 1) * 26, line, 21, GOLD, 0.95)
 		end
 	end
-	if ui.keys or ui.dialog then
+	if covered() then
 		return -- they have their own
+	elseif ui.keys then
+		hints({ { "A", "Done typing" }, { "B", "Clear the search" } })
+		return
 	end
 	local list = {}
 	if r then
@@ -2429,7 +2548,8 @@ end
 local pick_shown: Picker? = nil
 local function draw_pick(p: Picker)
 	local title = if p.only > 0 then p.kinds[p.only] else p.name
-	panel_head(if p.find ~= "" then title .. ": " .. p.find else title)
+	panel_head(title)
+	find_field(p.find, "Search in this list")
 	if vise.time.clock() < p.asked then
 		return -- whether there are pictures is known in a moment
 	end
@@ -2458,10 +2578,11 @@ local function draw_pick(p: Picker)
 		local w = if grid then CELL else PW
 		local hot = i == p.sel
 		local near = ui.mouse and mouse.x >= x and mouse.x < x + w and mouse.y >= math.max(y, LIST_Y)
-			and mouse.y < math.min(y + high, LIST_END) and ui.keys == nil and ui.dialog == nil
+			and mouse.y < math.min(y + high, LIST_END) and not covered()
 		-- The first click puts it on, the second one takes it.
 		zone(x, y, w, high, function()
 			ui.loose = true
+			p.quiet = false
 			if p.sel == i then
 				mouse.asked = "accept"
 			else
@@ -2502,7 +2623,9 @@ local function draw_pick(p: Picker)
 	end
 	g.pop_clip_rect()
 	clip_top, clip_end = 0, 1080
-	scroll_bar(pick_scroll, total)
+	scroll_bar(pick_scroll, total, function(to)
+		pick_scroll = to
+	end)
 	local count = string.format("%d / %d", if #p.show > 0 then at else 0, #p.show)
 	text(PX + PW - 22, 938, count, 20, GREY, 1, 0, 2)
 	if grid and #p.show > 0 then
@@ -2510,8 +2633,11 @@ local function draw_pick(p: Picker)
 	elseif p.key ~= "" and p.have == 0 then
 		text(PX + 22, 938, "No pictures of these yet.", 20, GOLD, 0.95)
 	end
-	if ui.keys or ui.dialog then
+	if covered() then
 		return -- they have their own
+	elseif ui.keys then
+		hints({ { "A", "Done typing" }, { "B", "Clear the search" } })
+		return
 	end
 	local list = { { "A", "Take it" }, { "B", if p.find ~= "" then "Show all" else "Leave it as it was" }, { "VIEW", "Search" } }
 	if p.key ~= "" then
@@ -2643,7 +2769,7 @@ local function draw_menu()
 		draw_list()
 	end
 	draw_names()
-	if ui.keys then
+	if ui.keys and not ui.keys.inline then
 		draw_keys(ui.keys)
 	elseif ui.dialog then
 		draw_dialog(ui.dialog)
