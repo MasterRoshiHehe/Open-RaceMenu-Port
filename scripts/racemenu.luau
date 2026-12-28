@@ -1725,9 +1725,18 @@ function Outfit.options(r: Row?, p: Picker?)
 		title = r.name
 	end
 	local is_clothes = item ~= "" and (p == nil or string.sub(p.id, 1, 1) == "c")
+	local kit = if p == nil and r and string.sub(r.id, 1, 1) == "k" then string.sub(r.id, 2) else ""
 	for _, row in ipairs(rows) do
 		if p and row.id == p.id and row.tab == 0 then
-			is_clothes = false -- a list of ready-made outfits
+			is_clothes, kit = false, item -- a list of ready-made outfits
+		end
+	end
+	-- A cheat: what the game does not have in her wardrobe yet goes in for nothing.
+	local new = if kit ~= "" then kit elseif is_clothes then item else ""
+	if new ~= "" then
+		local ok, has = call("VISE::_WARDROBE_HAS_ITEM", "u32,u32->b", 0, tonumber(new, 16))
+		if ok and has == false then
+			add("Add to her wardrobe", "own\t" .. (if kit ~= "" then "k" else "w") .. new)
 		end
 	end
 	if is_clothes and string.find(kv.worn or "", item, 1, true) == nil then

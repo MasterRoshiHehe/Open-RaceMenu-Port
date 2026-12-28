@@ -154,6 +154,32 @@ local function hex(s: string?): number
 end
 
 type Job = (ped: any, who: number, a: { string }) -> string?
+local LATER = "later" -- a job that goes on in the next tick
+local giving = { key = "", missed = 0, list = {} :: { any } }
+local checks: { any } = {} -- pieces to look at once more, a moment after they were added
+local slots_told = false
+-- For the log: in which slots the game keeps what is owned.
+local function tell_slots()
+	if slots_told then
+		return
+	end
+	slots_told = true
+	local n, seen, parts = call("VISE::_WARDROBE_ITEM_COUNT", "u32->u32", 0), {} :: { [number]: number }, {} :: { string }
+	for i = 0, (tonumber(n) or 0) - 1 do
+		local item = call("VISE::_WARDROBE_GET_ITEM", "u32,u32->u32", 0, i)
+		local slot = if item then call("VISE::_WARDROBE_SLOT_OF", "u64->u32", item) else nil
+		if type(slot) == "number" then
+			seen[slot] = (seen[slot] or 0) + 1
+		end
+	end
+	for slot, count in seen do
+		table.insert(parts, string.format("%08x x%d", slot, count))
+	end
+	for i = 1, #parts, 12 do
+		log("owned slots: " .. table.concat(parts, ", ", i, math.min(i + 11, #parts)))
+	end
+end
+
 local JOBS: { [string]: Job } = {
 	-- slot, label, number
 	save = function(ped, who, a)
@@ -193,6 +219,47 @@ local JOBS: { [string]: Job } = {
 	end,
 	active = function(ped, who, a)
 		return wears(ped, who, hex(a[1]))
+	end,
+	-- The game's own wardrobe gets the pieces, free. a: the ready-made outfit (or 0), then the pieces.
+	-- _WARDROBE_ADD_ITEM is the native for the game's own clothes (_WARDROBE_GRANT only takes items a mod added). It takes
+	-- 6 new ones a tick, so a long outfit goes on in the next tick.
+	own = function(_, _, a)
+		local key = table.concat(a, " ")
+		if giving.key ~= key then
+			giving.key, giving.missed, giving.list = key, 0, {}
+			for h in string.gmatch(a[2] or "", "%x+") do
+				table.insert(giving.list, { id = hex(h), piece = true })
+			end
+			table.insert(giving.list, { id = hex(a[1]), piece = false }) -- the outfit's own entry; without one it is listed by its pieces
+		end
+		tell_slots()
+		local new = 0
+		while new < 6 and #giving.list > 0 do
+			local next_ = table.remove(giving.list, 1) :: any
+			local id = next_.id
+			if id ~= 0 and call("VISE::_WARDROBE_HAS_ITEM", "u32,u32->b", 0, id) ~= true then
+				new += 1
+				local slot = call("VISE::_WARDROBE_SLOT_OF", "u64->u32", id)
+				if type(slot) ~= "number" then
+					slot = 0 -- the game's "no slot"
+				end
+				local before = call("VISE::_WARDROBE_ITEM_COUNT", "u32->u32", 0)
+				local added = call("VISE::_WARDROBE_ADD_ITEM", "u32,u32,u32->b", 0, id, slot)
+				log(string.format("add %08x: slot_of %08x, answer %s, %s owned before", id, slot, tostring(added), tostring(before)))
+				table.insert(checks, { id = id, wait = 2 })
+				if added ~= true then
+					log(string.format("the game did not take %08x", id))
+					if next_.piece then
+						giving.missed += 1
+					end
+				end
+			end
+		end
+		if #giving.list > 0 then
+			return LATER
+		end
+		giving.key = ""
+		return if giving.missed == 0 then nil else string.format("the game did not take %d of the pieces", giving.missed)
 	end,
 	current = function(ped, who, _)
 		return wears_unsaved(ped, who)
@@ -251,6 +318,9 @@ local function run_job()
 			local job = JOBS[verb]
 			if job then
 				local ok, v = pcall(job, ped, who, string.split(rest or "", " "))
+				if ok and v == LATER then
+					return -- not done yet: again next tick
+				end
 				why = if ok then v else tostring(v)
 			else
 				why = "outfit_menu.luau is older than vi_body.asi"
@@ -280,6 +350,14 @@ function OutfitMenu.tick(dt: number?)
 		local ped, who = player()
 		if who ~= nil then
 			mend(ped, who)
+		end
+	end
+	for i = #checks, 1, -1 do
+		local c = checks[i]
+		c.wait -= dt or 0
+		if c.wait <= 0 then
+			table.remove(checks, i)
+			log(string.format("later %08x: owned %s, %s owned in all", c.id, tostring(call("VISE::_WARDROBE_HAS_ITEM", "u32,u32->b", 0, c.id)), tostring(call("VISE::_WARDROBE_ITEM_COUNT", "u32->u32", 0))))
 		end
 	end
 	if now.job ~= "" then
