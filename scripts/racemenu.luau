@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.1.1: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
+-- RaceMenu for Leonida 0.2.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason.
 --
 -- Open it on foot with L1 + D-pad up (or F12). The sliders are vi_body.asi's (the CBBE body mod);
 -- racemenu.asi in plugins carries the commands to it. This script draws the menu and moves the camera.
@@ -142,7 +142,8 @@ end
 
 -- The menu ------------------------------------------------------------------
 
-type Dialog = { title: string, text: string, options: { { label: string, run: () -> () } }, sel: number, back: () -> () }
+type Option = { label: string, run: () -> (), now: string? }
+type Dialog = { title: string, text: string, options: { Option }, sel: number, back: () -> () }
 type Picker = { id: string, name: string, numbers: { number }, names: { string }, sel: number, on: number, start: number, rest: number }
 type Keys = { title: string, text: string, row: number, col: number, shift: boolean, live: boolean,
 	done: (string) -> (), back: () -> () }
@@ -744,7 +745,7 @@ local function ask_text(title: string, start: string, live: boolean, done: (stri
 	fresh_buttons()
 end
 
-local function ask(title: string, text: string, options: { { label: string, run: () -> () } }, sel: number)
+local function ask(title: string, text: string, options: { Option }, sel: number)
 	local function back()
 		ui.dialog = nil
 	end
@@ -784,27 +785,55 @@ local function name_and(title: string, run: (string) -> ())
 	end, nothing)
 end
 
+-- The four bodies a preset can be: the one worn, and the three that Workout Body grows into. Each with the row that does it.
+local PLACES = { { "Default", "a15" }, { "Muscular", "a16" }, { "Fat", "a17" }, { "Muscular + Fat", "a18" } }
+
+-- Asks what the open body preset is for, and closes the menu.
+local function use_as(none: string)
+	local options: { Option } = {}
+	local now = string.split(kv.bodies or "", "|")
+	for i, place in ipairs(PLACES) do
+		table.insert(options, { label = place[1], now = now[i], run = function()
+			send("act\t" .. place[2] .. "\t")
+			send("close\tsave")
+		end })
+	end
+	table.insert(options, { label = none, run = function()
+		send("close\tsave")
+	end })
+	ask("Use it as", "On the right is what you have there now.", options, 1)
+end
+
 local function leave()
 	local body, face = kv.body_changed == "1", kv.face_changed == "1"
-	if not body and not face and (kv.undo or "") == "" then
+	-- Open, but not one of the lead's bodies: closing alone does not change how they look.
+	local unused = (kv.places or "") == ""
+	if not body and not face and not unused and (kv.undo or "") == "" then
 		send("close\tsave")
 		return
 	end
-	local options = {
-		{ label = "Save", run = function()
+	local options: { Option } = {
+		{ label = if body or face then "Save" else "Close", run = function()
 			send("close\tsave")
 		end },
 	}
+	if body or unused then
+		table.insert(options, { label = if body then "Save and use as..." else "Use as...", run = function()
+			use_as(if body then "Only save it" else "Only close")
+		end })
+	end
 	if body or face then
 		table.insert(options, { label = "Save as a new preset", run = function()
 			name_and("Name of the new preset", function(name)
-				if body then
-					send("act\ta1\t" .. name)
-				end
 				if face then
 					send("act\ta5\t" .. name)
 				end
-				send("close\tsave")
+				if body then
+					send("act\ta1\t" .. name)
+					use_as("Only save it")
+				else
+					send("close\tsave")
+				end
 			end)
 		end })
 	end
@@ -812,7 +841,11 @@ local function leave()
 		send("close\tdiscard")
 	end })
 	table.insert(options, { label = "Go on editing", run = nothing })
-	ask("Done?", "Undo everything puts back what was there when the menu opened, or at your last save.", options, 1)
+	local about = "Undo everything puts back what was there when the menu opened, or at your last save."
+	if unused then
+		about = string.format("%s is not one of %s's bodies yet. Use it as one to see it in the game.", kv.body or "", kv.lead or "")
+	end
+	ask("Done?", about, options, if unused then 2 else 1)
 end
 
 local function press_row(r: Row)
@@ -1357,8 +1390,17 @@ local function note(): string
 	if tab == "Body" and kv.body_off == "1" then
 		return "Jason's body is switched off in the mod's settings, so these do nothing now."
 	end
-	if (tab == "Body" or tab == "Workout" or tab == "Presets") and kv.workout == "1" then
-		return "Workout Body is on: you edit the default body, and training is added on top."
+	if tab == "Body" or tab == "Workout" or tab == "Presets" then
+		local places = kv.places or ""
+		if places == "" then
+			return "This preset is not in use yet. Use it as one of the four bodies in Presets."
+		elseif places ~= "Default" then
+			return "You edit your " .. places .. " body. " .. (if kv.workout == "1"
+				then "In the game it shows as far as training has come."
+				else "Workout Body is off, so the game does not show it.")
+		elseif kv.workout == "1" then
+			return "You edit your Default body. In the game, training is added on top."
+		end
 	end
 	for _, r in ipairs(rows) do
 		if has(r, "x") then
@@ -1522,7 +1564,13 @@ local function draw_dialog(d: Dialog)
 			fade(x + 30, oy, 230, 40, WHITE, 0.02, 0.24)
 			fade(x + 260, oy, 230, 40, WHITE, 0.24, 0.02)
 		end
-		text(x + 260, oy + 8, o.label, 22, if i == d.sel then WHITE else GREY, 1, if i == d.sel then 1 else 0, 1)
+		local ink, bold = if i == d.sel then WHITE else GREY, if i == d.sel then 1 else 0
+		if o.now then
+			text(x + 40, oy + 8, o.label, 22, ink, 1, bold)
+			text(x + 480, oy + 10, fit(o.now, 19, 250), 19, GREY, 1, 0, 2)
+		else
+			text(x + 260, oy + 8, o.label, 22, ink, 1, bold, 1)
+		end
 	end
 	hints({ { "A", "Select" }, { "B", "Back" } })
 end
