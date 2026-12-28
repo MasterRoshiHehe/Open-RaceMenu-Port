@@ -15,8 +15,10 @@
  *
  *   event "racemenu.input" {"m":moved,"x":0..1,"y":0..1,"dx":way,"dy":way,"b":buttons,"w":wheel,"k":"13 65"}
  *
- * No game hooks, no memory writes, no natives. The mouse and the keyboard are read
- * with Windows' own low level hooks, which are gone when the menu is closed.
+ * No game hooks, no memory writes, no natives. The mouse is asked where it is; its
+ * buttons and wheel come from the messages of the game's window (WH_GETMESSAGE on that
+ * thread), keys from a low level keyboard hook. Both are gone when the menu is closed.
+ * Where Windows does not call the keyboard hook, VISE's scripts see the keys themselves.
  */
 #define WIN32_LEAN_AND_MEAN
 #define PSAPI_VERSION 2
@@ -29,7 +31,7 @@
 #include <string.h>
 #include "vise.h"
 
-#define RM_VERSION "0.4.0"
+#define RM_VERSION "0.4.1"
 #define WIRE_VERSION 1
 #define PART 20000    /* text bytes per event; escaped it stays below VISE's 32768 */
 #define MOST 1000000  /* a text longer than this is a mistake */
@@ -180,10 +182,16 @@ static volatile LONG64 g_word;      /* second: a game that hangs or a script tha
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static struct {
     int placed, moved, buttons, tapped, wheel;
-    double x, y, dx, dy;            /* parts of the game's window; the way goes on where the window ends */
+    double x, y, dx, dy;            /* parts of the game's window */
+    POINT last;                     /* where the mouse was, in the window */
+    int pulls;                      /* how often it was put back to the middle, one after the other */
+    LONG64 pulled, up_since[3];
     unsigned char key[256];         /* 1: down, 2: pressed since it was last told */
 } g_in;                             /* only what was kept from the game */
+static struct counts { int moves, clicks, wheel, keys; DWORD deaf; } g_count; /* since the menu came, for the log */
 static char g_told[600];
+
+static int is_down(int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; }
 
 /* The game's window if it is in front, and the menu is open and alive. */
 static HWND input_window(void)
@@ -196,53 +204,94 @@ static HWND input_window(void)
     return pid == GetCurrentProcessId() ? w : NULL;
 }
 
-/* The mouse at `pt`, seen from where it was. The game may hold it in the middle of the window, and the
- * moves that are kept back leave it where it is, so the way it went counts and not the place. */
-static void mouse_moved(HWND w, POINT pt)
+/* Looks where the mouse is. Windows does not call a low level mouse hook of a process that also reads the raw mouse
+ * (Vodka does) while its own window is in front, so the place is asked for instead. The game keeps the arrow hidden and
+ * inside the window; where it also puts it back to the middle all the time, only the way from there counts. */
+static void look_at_mouse(void)
 {
-    POINT was, in;
+    POINT p;
     RECT c;
-    if (!GetCursorPos(&was) || !GetClientRect(w, &c) || c.right <= 0 || c.bottom <= 0) return;
+    HWND w = input_window();
+    LONG64 now = (LONG64)GetTickCount64();
+    int way_x, way_y, middle;
+    if (!w || !GetCursorPos(&p) || !ScreenToClient(w, &p) || !GetClientRect(w, &c) || c.right <= 0 || c.bottom <= 0) return;
+    AcquireSRWLockExclusive(&g_lock);
+    way_x = p.x - g_in.last.x;
+    way_y = p.y - g_in.last.y;
+    g_in.last = p;
     if (!g_in.placed) {
-        in = was;
-        ScreenToClient(w, &in);
-        g_in.x = (double)in.x / c.right;
-        g_in.y = (double)in.y / c.bottom;
-        if (g_in.x < 0 || g_in.x > 1 || g_in.y < 0 || g_in.y > 1) g_in.x = g_in.y = 0.5;
         g_in.placed = 1;
+        g_in.x = g_in.y = 0.5;
+        g_in.pulls = 0;
+    } else if (way_x || way_y) {
+        middle = abs((int)(p.x - c.right / 2)) <= 1 && abs((int)(p.y - c.bottom / 2)) <= 1;
+        if (now - g_in.pulled > 1000) g_in.pulls = 0;
+        if (middle) {               /* put back, or there by chance: then the next one is not */
+            g_in.pulls++;
+            g_in.pulled = now;
+        }
+        if (g_in.pulls < 3) {
+            g_in.x = (double)p.x / c.right;
+            g_in.y = (double)p.y / c.bottom;
+        } else if (!middle) {
+            g_in.x += (double)way_x / c.right;
+            g_in.y += (double)way_y / c.bottom;
+        }
+        if (!middle) {
+            g_in.dx += (double)way_x / c.right;
+            g_in.dy += (double)way_y / c.bottom;
+            g_in.moved = 1;
+            g_count.moves++;
+        }
+        if (g_in.x < 0) g_in.x = 0;
+        if (g_in.x > 1) g_in.x = 1;
+        if (g_in.y < 0) g_in.y = 0;
+        if (g_in.y > 1) g_in.y = 1;
     }
-    if (pt.x == was.x && pt.y == was.y) return;
-    g_in.dx += (double)(pt.x - was.x) / c.right;
-    g_in.dy += (double)(pt.y - was.y) / c.bottom;
-    g_in.x += (double)(pt.x - was.x) / c.right;
-    g_in.y += (double)(pt.y - was.y) / c.bottom;
-    if (g_in.x < 0) g_in.x = 0;
-    if (g_in.x > 1) g_in.x = 1;
-    if (g_in.y < 0) g_in.y = 0;
-    if (g_in.y > 1) g_in.y = 1;
-    g_in.moved = 1;
+    /* A button let go outside the window: no message comes for it. */
+    for (int i = 0; i < 3; i++) {
+        static const int key[3] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON };
+        int k = i < 2 && GetSystemMetrics(SM_SWAPBUTTON) ? key[1 - i] : key[i];
+        if (!(g_in.buttons & (1 << i)) || is_down(k)) g_in.up_since[i] = now;
+        else if (now - g_in.up_since[i] > 150) g_in.buttons &= ~(1 << i);
+    }
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
-static LRESULT CALLBACK on_mouse(int code, WPARAM msg, LPARAM lp)
+/* Buttons and wheel, as the game's window is about to get them: the menu's are taken out. */
+static LRESULT CALLBACK on_message(int code, WPARAM removed, LPARAM lp)
 {
-    const MSLLHOOKSTRUCT *e = (const MSLLHOOKSTRUCT *)lp;
-    int bit = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ? 1 : msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ? 2
-            : msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP ? 4 : 0;
-    int down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN, keep = 0;
-    HWND w;
-    if (code != HC_ACTION) return CallNextHookEx(NULL, code, msg, lp);
-    w = input_window();
+    MSG *m = (MSG *)lp;
+    int bit = 0, down = 0, keep = 0;
+    if (code != HC_ACTION || removed != PM_REMOVE || m->message < WM_MOUSEFIRST || m->message > WM_MOUSELAST)
+        return CallNextHookEx(NULL, code, removed, lp);
+    switch (m->message) {
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: down = 1; /* fall through */
+    case WM_LBUTTONUP: bit = 1; break;
+    case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: down = 1; /* fall through */
+    case WM_RBUTTONUP: bit = 2; break;
+    case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: down = 1; /* fall through */
+    case WM_MBUTTONUP: bit = 4; break;
+    }
     AcquireSRWLockExclusive(&g_lock);
     if (bit && !down) {             /* let go: the game hears of it only if it heard of the press */
         keep = (g_in.buttons & bit) != 0;
         g_in.buttons &= ~bit;
-    } else if (w) {
-        if (bit) { g_in.buttons |= bit; g_in.tapped |= bit; keep = 1; }
-        else if (msg == WM_MOUSEWHEEL) { g_in.wheel += (short)HIWORD(e->mouseData); keep = 1; }
-        else if (msg == WM_MOUSEMOVE) { mouse_moved(w, e->pt); keep = 1; }
+    } else if ((bit || m->message == WM_MOUSEWHEEL) && input_window()) {
+        keep = 1;
+        if (bit) {
+            g_in.buttons |= bit;
+            g_in.tapped |= bit;
+            g_in.up_since[bit >> 1] = (LONG64)GetTickCount64();
+            g_count.clicks++;
+        } else {
+            g_in.wheel += (short)HIWORD(m->wParam);
+            g_count.wheel++;
+        }
     }
     ReleaseSRWLockExclusive(&g_lock);
-    return keep ? 1 : CallNextHookEx(NULL, code, msg, lp);
+    if (keep) m->message = WM_NULL;
+    return CallNextHookEx(NULL, code, removed, lp);
 }
 
 /* The keys the menu knows, and those that write a name. */
@@ -251,8 +300,6 @@ static int menu_key(DWORD k)
     return k == VK_BACK || k == VK_TAB || k == VK_RETURN || k == VK_ESCAPE || k == VK_SPACE || (k >= VK_PRIOR && k <= VK_DOWN)
         || (k >= '0' && k <= '9') || (k >= 'A' && k <= 'Z') || (k >= VK_OEM_1 && k <= VK_OEM_3) || (k >= VK_OEM_4 && k <= VK_OEM_7);
 }
-
-static int is_down(int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; }
 
 static LRESULT CALLBACK on_key(int code, WPARAM msg, LPARAM lp)
 {
@@ -270,6 +317,7 @@ static LRESULT CALLBACK on_key(int code, WPARAM msg, LPARAM lp)
                && !is_down((int)e->vkCode)) { /* one that is down already was pressed before the menu came */
         AcquireSRWLockExclusive(&g_lock);
         g_in.key[e->vkCode] = 3;
+        g_count.keys++;
         ReleaseSRWLockExclusive(&g_lock);
         keep = 1;
     }
@@ -290,20 +338,29 @@ static DWORD WINAPI input_thread(void *self)
     fn_dpi dpi = (fn_dpi)(void *)GetProcAddress(GetModuleHandleA("user32.dll"), "SetThreadDpiAwarenessContext");
     MSG msg;
     if (dpi) dpi((HANDLE)(INT_PTR)-4); /* real pixels, per monitor */
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); /* every move of the mouse waits for this */
-    HHOOK mouse = SetWindowsHookExW(WH_MOUSE_LL, on_mouse, (HINSTANCE)self, 0);
-    HHOOK keys = SetWindowsHookExW(WH_KEYBOARD_LL, on_key, (HINSTANCE)self, 0);
-    UINT_PTR timer = SetTimer(NULL, 0, 200, NULL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); /* every key waits for this */
+    HHOOK keys = SetWindowsHookExW(WH_KEYBOARD_LL, on_key, (HINSTANCE)self, 0), messages = NULL;
+    DWORD of = 0;
     ULONGLONG end = 0;
-    while (timer && GetMessageW(&msg, NULL, 0, 0) > 0) {
-        DispatchMessageW(&msg);
+    for (;;) {
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 4, QS_ALLINPUT);
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        HWND w = input_window();
+        DWORD owner = w ? GetWindowThreadProcessId(w, NULL) : 0;
+        if (owner && owner != of) {
+            if (messages) UnhookWindowsHookEx(messages);
+            messages = SetWindowsHookExW(WH_GETMESSAGE, on_message, (HINSTANCE)self, owner);
+            of = owner;             /* where it does not go in, the log says so when the menu closes */
+            g_count.deaf = messages ? 0 : GetLastError();
+        }
+        look_at_mouse();
         if (g_open) end = 0;
         else if (!end) end = GetTickCount64() + 3000;
         if (end && (!holding() || GetTickCount64() > end)) break;
     }
-    if (timer) KillTimer(NULL, timer);
-    if (mouse) UnhookWindowsHookEx(mouse);
+    if (messages) UnhookWindowsHookEx(messages);
     if (keys) UnhookWindowsHookEx(keys);
+    Sleep(100);                     /* on_message may still be on its way out in the game's thread */
     InterlockedExchange(&g_running, 0);
     FreeLibraryAndExitThread((HMODULE)self, 0);
     return 0;
@@ -367,6 +424,10 @@ static void set_open(int open)
     if (!g_running) { g_in.buttons = 0; memset(g_in.key, 0, sizeof g_in.key); }
     ReleaseSRWLockExclusive(&g_lock);
     g_told[0] = 0;
+    if (open) memset(&g_count, 0, offsetof(struct counts, deaf));
+    else logf_(VISE_LOG_INFO, "racemenu: input: %d moves, %d clicks, %d wheel, %d keys kept from the game%s; button hook %lu",
+               g_count.moves, g_count.clicks, g_count.wheel, g_count.keys,
+               g_in.pulls >= 3 ? ", the game holds the mouse in the middle" : "", g_count.deaf);
     InterlockedExchange(&g_open, open);
 }
 
