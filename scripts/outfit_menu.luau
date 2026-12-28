@@ -1,5 +1,5 @@
 --!strict
--- Outfit menu for Leonida 0.1.0: opens RaceMenu's outfit pages in place of the wardrobe's own menu, and keeps the outfits
+-- Outfit menu for Leonida 0.1.1: opens RaceMenu's outfit pages in place of the wardrobe's own menu, and keeps the outfits
 -- where the game keeps them.
 --
 -- vi_body.asi knows the clothes and puts them on, racemenu.luau draws the pages; both are needed. This script does what
@@ -18,8 +18,17 @@ local SETTINGS = {
 	at_the_trunk = false,
 }
 
-local VERSION = "0.1.0"
+local VERSION = "0.1.1"
 local WEARS = 0xEBB951C3 -- the slot of what is worn when it is no saved outfit
+local LASTING = 0x9D26590D -- the slot of what the character comes back to when that is no saved outfit
+-- The ten saved outfits. Only these and LASTING may be what a character comes back to.
+local SAVED = {
+	[0x880274E1] = true, [0x9C0B9D3B] = true, [0x9DC7A0B3] = true, [0xB8A05664] = true, [0xCA6379EA] = true,
+	[0xE251A9C6] = true, [0xFD375F91] = true, [0xFEFD631D] = true, [0x563E915A] = true, [0x6D89BEDC] = true,
+}
+-- Workout Wear, Swimwear, Bathrobe, Underwear, Nightwear: worn for a while. A character who should come back to one of
+-- these is dressed again and again, twice a second.
+local FOR_A_WHILE = { [0x41E5E6B6] = true, [0x44A72B72] = true, [0xE2C176D8] = true, [0x89DB5AEC] = true, [0x1116FCCB] = true }
 local LEADS = { [0xD058819F] = "Lucia", [0x072B3FF4] = "Jason" }
 
 local OutfitMenu = {}
@@ -98,12 +107,46 @@ local function name(who: number, slot: number, label: number, number: number)
 	call("PERSCHAR::_SET_SAVED_PERSCHAR_OUTFIT_TYPE", "u32,u32,u32->", who, slot, label)
 end
 
--- 0: what is worn, 1: the saved outfit that the character comes back to.
-local function wears(who: number, slot: number, saved: boolean)
-	if saved then
-		call("PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,u32,i32->", who, slot, 1)
+-- 0: what is worn, 1: what the character comes back to.
+local function set_active(who: number, slot: number, which: number)
+	call("PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,u32,i32->", who, slot, which)
+end
+
+local function wears_unsaved(ped: any, who: number): string?
+	local why = copy_worn(ped, who, WEARS)
+	if why == nil then
+		set_active(who, WEARS, 0)
 	end
-	call("PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,u32,i32->", who, slot, 0)
+	return why
+end
+
+-- What is worn is the outfit in this slot.
+local function wears(ped: any, who: number, slot: number): string?
+	if not SAVED[slot] then
+		return wears_unsaved(ped, who)
+	end
+	set_active(who, slot, 1)
+	set_active(who, slot, 0)
+	return nil
+end
+
+-- Version 0.1.0 could leave a character coming back to an outfit that is worn for a while, and the save keeps that. As the
+-- game does it for a look of its own: what is worn now is what the character comes back to. Not at the first sight of it:
+-- just after loading a character may not have everything on yet.
+local seen = 0
+local function mend(ped: any, who: number)
+	local slot = call("PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,u32->u32", who, 1)
+	seen = if FOR_A_WHILE[slot] then seen + 1 else 0
+	if seen < 5 then
+		return
+	end
+	seen = 0
+	local why = copy_worn(ped, who, LASTING)
+	if why == nil then
+		set_active(who, LASTING, 1)
+		set_active(who, LASTING, 0)
+	end
+	log(string.format("%s came back to %08x again and again: %s", LEADS[who], slot, why or "ended"))
 end
 
 local function hex(s: string?): number
@@ -120,7 +163,7 @@ local JOBS: { [string]: Job } = {
 			if hex(a[2]) ~= 0 then
 				name(who, slot, hex(a[2]), tonumber(a[3] or "") or 0)
 			end
-			wears(who, slot, true)
+			why = wears(ped, who, slot)
 		end
 		return why
 	end,
@@ -148,16 +191,11 @@ local JOBS: { [string]: Job } = {
 		name(who, slot, 0, 0)
 		return nil
 	end,
-	active = function(_, who, a)
-		wears(who, hex(a[1]), true)
-		return nil
+	active = function(ped, who, a)
+		return wears(ped, who, hex(a[1]))
 	end,
 	current = function(ped, who, _)
-		local why = copy_worn(ped, who, WEARS)
-		if why == nil then
-			wears(who, WEARS, false)
-		end
-		return why
+		return wears_unsaved(ped, who)
 	end,
 }
 
@@ -232,7 +270,18 @@ local function is_held(): boolean
 	return vise.input.pad_is_down("LB") or vise.input.is_key_down(0x10)
 end
 
-function OutfitMenu.tick()
+local MEND_EVERY = 2
+local till_mend = MEND_EVERY
+
+function OutfitMenu.tick(dt: number?)
+	till_mend -= dt or 0
+	if till_mend <= 0 then
+		till_mend = MEND_EVERY
+		local ped, who = player()
+		if who ~= nil then
+			mend(ped, who)
+		end
+	end
 	if now.job ~= "" then
 		run_job()
 	end
@@ -272,12 +321,12 @@ if not OutfitMenu.hooks.native and vise and vise.events and vise.on_tick then
 	vise.events.on("racemenu.state", function(payload: any)
 		OutfitMenu.on_state(payload)
 	end)
-	vise.on_tick(function(_dt: number)
+	vise.on_tick(function(dt: number)
 		if not vise.native.available() then
 			return
 		end
 		-- VISE drops a tick that fails until the script is loaded again.
-		local ok, err = pcall(OutfitMenu.tick)
+		local ok, err = pcall(OutfitMenu.tick, dt)
 		if not ok then
 			now.job, visited = "", true
 			log("error: " .. string.sub(tostring(err), 1, 200))
