@@ -776,7 +776,7 @@ local function start_scene()
 	scene.no_cam = false
 	scene.yaw, scene.zoom, scene.lift, scene.turned, scene.shown = 0.35, 1, 0, false, ""
 	scene.other = nil
-	scene.held = not Outfit.on -- the wardrobe does both itself
+	scene.held = not Outfit.on or kv.away == "1" -- the wardrobe does both itself
 	if scene.held then
 		call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", ped, true)
 	end
@@ -1080,6 +1080,21 @@ local function on_open()
 	log((if Outfit.on then "outfits open for " else "open for ") .. (kv.lead or "?"))
 end
 
+-- RaceMenu became the wardrobe menu, or the other way round, without closing. The camera, the light, the animation and
+-- the pointer go on.
+local function on_switch()
+	if ui.make then
+		pcall(pics_send, "end")
+	end
+	ui.dialog, ui.pick, ui.keys, ui.make = nil, nil, nil, nil
+	ui.tab = tonumber(kv.tab or "") or 0
+	ui.focus, ui.scroll, ui.shot, ui.want_list = "", 0, nil, ""
+	ui.sel = {}
+	Outfit.asked, Fav.place = "", ""
+	fresh_buttons()
+	log(if Outfit.on then "on to the outfits" else "on to RaceMenu")
+end
+
 local function on_close()
 	if not ui.open then
 		return
@@ -1132,7 +1147,11 @@ vise.events.on("racemenu.state", function(payload: any)
 	if text == nil then
 		return
 	end
+	local was = Outfit.on
 	read_state(text)
+	if ui.open and kv.open == "1" and Outfit.on ~= was then
+		on_switch()
+	end
 	local number, note = string.match(kv.notice or "", "^(%d+) ?(.*)$")
 	if kv.open == "1" then
 		if not ui.open then
@@ -1559,7 +1578,7 @@ function Outfit.extra(r: Row?, button: string): (string?, (() -> ())?)
 	end
 	local empty, row = has(r, "e"), has(r, "r")
 	local line = "act\t" .. r.id .. "\t"
-	if button == "X" and not empty and not row then
+	if button == "X" and not empty and not row and kv.away ~= "1" then
 		return if has(r, "t") then "Remove from trunk" else "Add to trunk", function()
 			send(line .. "trunk")
 		end
@@ -1716,7 +1735,9 @@ function Outfit.options(r: Row?, p: Picker?)
 		ui.pick = nil
 		go_tab(#tabs - 1)
 	end })
-	add("Open the game's wardrobe", "act\txgame\t")
+	if kv.away ~= "1" then
+		add("Open the game's wardrobe", "act\txgame\t")
+	end
 	ask(title, about, options, 1)
 end
 
@@ -2604,7 +2625,7 @@ local function tick(dt: number)
 	if not ui.drawn then
 		return
 	end
-	if not scene.on and (Outfit.camera or not Outfit.on) then
+	if not scene.on and (Outfit.camera or not Outfit.on or kv.away == "1") then
 		start_scene()
 	end
 	ui.check += dt
@@ -3172,7 +3193,17 @@ local function panel_head(title: string)
 		return
 	end
 	text(PX + 22, 64, string.upper(kv.lead or ""), 38, WHITE, 1, 2)
-	text(PX + PW - 22, 78, "RACEMENU", 19, GREY, 1, 1, 2)
+	-- A click on the name leads to the wardrobe menu.
+	local w = wide("RACEMENU", 19, 1)
+	local x = PX + PW - 22 - w
+	local over = ui.pick == nil and ui.mouse and not covered() and mouse.x >= x - 10 and mouse.x < x + w + 10
+		and mouse.y >= 66 and mouse.y < 108
+	text(PX + PW - 22, 78, "RACEMENU", 19, if over then WHITE else GREY, 1, 1, 2)
+	if ui.pick == nil then
+		zone(x - 10, 66, w + 20, 42, function()
+			send("wardrobe")
+		end)
+	end
 	-- Categories
 	local n = #tabs
 	local step = (PW - 88) / math.max(1, n)
