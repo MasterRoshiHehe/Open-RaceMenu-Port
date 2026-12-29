@@ -59,6 +59,7 @@ static unsigned int g_seen[3];
 static unsigned char *g_buf;
 static size_t g_room;
 static volatile LONG g_open;  /* the menu is open */
+static int g_solo;             /* it is another mod's own menu: the engine has no part in it, and she is left alone */
 
 static void logf_(vise_log_level_t lvl, const char *fmt, ...)
 {
@@ -676,6 +677,18 @@ static void carry(unsigned int what)
     if (what == 0) set_open(len > 6 && memcmp(g_buf, "open\t1", 6) == 0);
 }
 
+/* A mod's own menu needs the input from here and nothing else, so it is opened and closed here, also without an engine. */
+static void solo(int open)
+{
+    char json[80];
+    const char *t = open ? "open\t1\n" : "open\t0\n";
+    vise_str_view_t name = { "racemenu.state", 14 };
+    vise_str_view_t out = { json, rm_payload(json, 0, 1, 1, (const unsigned char *)t, strlen(t)) };
+    g_solo = open;
+    set_open(open);
+    g_host->emit_event(g_host->ctx, name, out, VISE_EVENT_EMIT_DEFERRED);
+}
+
 static void VISE_CALL on_cmd(void *user, vise_str_view_t name, vise_str_view_t payload)
 {
     char line[1024];
@@ -686,6 +699,12 @@ static void VISE_CALL on_cmd(void *user, vise_str_view_t name, vise_str_view_t p
         return;
     }
     InterlockedExchange64(&g_word, (LONG64)GetTickCount64());
+    if (g_solo && n == 5 && memcmp(line, "hello", 5) == 0) solo(0); /* the script was loaded again */
+    if (n == 10 && memcmp(line, "open\talone", 10) == 0 && !g_open) { solo(1); return; }
+    if (g_solo) {
+        if (n >= 5 && memcmp(line, "close", 5) == 0) solo(0);
+        return;
+    }
     if (!g_send) find_engine();
     if (g_send) {
         /* A script that starts again has seen nothing yet. */
@@ -774,6 +793,13 @@ static void tell_pics(void)
 static void VISE_CALL on_tick(void *user, double dt)
 {
     (void)user;
+    if (g_solo) {
+        if ((LONG64)GetTickCount64() - g_word > 4000) solo(0);
+        tell_pics();
+        tick_input();
+        her_tick(0);
+        return;
+    }
     if (!g_read) {
         if (g_wrong || !(dt > 0)) return;
         g_wait += dt;

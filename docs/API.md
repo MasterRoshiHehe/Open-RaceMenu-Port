@@ -3,13 +3,14 @@
 Your mod can put pages and rows into RaceMenu: sliders, switches, lists, buttons, bars and text. RaceMenu draws them, reads controller,
 keyboard and mouse, and does search, favourites, undo and "undo everything" for them. Your mod is told what the player changed. It works the
 same with the standalone menu and with a body mod behind it. API version **1**, RaceMenu 0.19.0 or newer; pages below pages and
-hair lists need 0.20.0.
+hair lists need 0.20.0, a menu of your own 0.22.0.
 
 - [A page in ten lines](#a-page-in-ten-lines)
 - [The library](#the-library)
 - [Rows](#rows)
 - [Pages below pages](#pages-below-pages)
 - [Hair lists](#hair-lists)
+- [A menu of your own](#a-menu-of-your-own)
 - [Good to know](#good-to-know)
 - [Events, for native plugins or without the library](#events)
 - [Another engine behind the menu](#another-engine-behind-the-menu)
@@ -40,13 +41,15 @@ unchanged: then your page simply never shows. The order in which scripts load do
 |---|---|
 | `mod`, `page` | names in letters, digits, `_`, `-` and `.`, at most 64. `mod` must be yours alone |
 | `title` | what the tab is called |
-| `icon` | a white PNG with transparent ground, about 64 x 64, from the `scripts` folder: `"my_mod/icon.png"`. Without one: the first two letters |
+| `icon` | a white PNG with transparent ground, about 64 x 64, from the `scripts` folder: `"my_mod/icon.png"`. Without one: the title where it has room, else its first two letters |
 | `into` | puts the rows on one of the menu's own pages instead of a new tab: `"Presets"`, `"Character"`, `"Body"`, `"Skin"`, `"Head"`, `"Face"`, `"Eyes"`, `"Mouth"`, `"Hair"`, `"Makeup"`, `"Piercings"`, `"Tattoos"`; with a body mod also `"Workout"`. The title is their heading. Where the menu has no such page, it gets a tab of its own |
 | `under` | another page of yours, or its `"mod/page"`: this page is no tab, see [Pages below pages](#pages-below-pages) |
 | `lead` | `"Lucia"` or `"Jason"`: only for that one |
 | `order` | where the tab stands, 100 if you leave it out; smaller comes first |
 | `note` | a line below the rows |
 | `shot`, `behind` | what the camera shows, see [Rows](#rows) |
+| `color` | `"9E4A66"`: this colour while the page is up, in place of the gold and of the white of what is chosen, and a little of it in the dark behind (0.22.0) |
+| `alone`, `view`, `menu` | see [A menu of your own](#a-menu-of-your-own) |
 
 | Call | |
 |---|---|
@@ -84,6 +87,7 @@ Every row has an `id`, which must be the only one of that name in your mod, and:
 | `percent`, `unit`, `decimals` | slider, bar | how the number is written |
 | `low`, `high` | slider | words for its ends |
 | `options` | list | the lines, at most 3000 |
+| `rest` | list | `false`: only what is chosen counts. Resting on a line, leaving the list, and left and right tell you nothing; choosing the same line again does. No undo for it (0.22.0) |
 | `confirm`, `ask` | button | asks "are you sure" first; asks for a text first |
 | `text` | all | shown in place of the value |
 | `off` | all | grey, and does nothing |
@@ -122,6 +126,25 @@ whole list, where a press puts a style in or takes it out, as many as the player
 with `item`, `variant` and `slot`, the hair and the bands that belong to it. A hair colour is never among them (0.20.3): the same hair in many colours is one line, and the player keeps the colour worn. The row counts its styles unless you give a `text`. These
 choices are kept at once: undo, and "undo everything", leave them alone. With an older engine behind the menu the row says that it needs a newer one.
 
+## A menu of your own
+
+```luau
+local main = RaceMenu.page({ mod = "my_mod", page = "main", title = "Scenes", menu = "My Mod", alone = true, view = "game", color = "9E4A66" })
+main:list("scene", { name = "Scene", options = names, rest = false }, function(value) play(value) end)
+main:show()
+main:open()
+```
+
+With `alone = true` on every page of your mod, they are a menu of their own in RaceMenu's layout (0.22.0). They are never among RaceMenu's
+pages, and while they are up they are the only ones; `page:open()`, or `racemenu.open` with `mod`, is the only way in. `menu` is the name on top, else
+it is `mod`. Pages below pages, search, favourites and undo work as always.
+
+Such a menu only draws and reads the buttons, which are kept from the game as always. There is no camera, no light and no animation,
+the character is neither held nor protected, and it also opens in a vehicle or while a script has the character. That is `view = "game"`, the only view it has so far: say it, so that
+your menu stays as it is should others come. `lead` and `into` mean nothing here, `lead` in the events is empty, and `hair` rows do not work.
+`racemenu.opened` and `racemenu.closed` carry `mod` and `page` (the page that is up) for it, and neither for RaceMenu itself. Circle closes it at once;
+close it yourself with `racemenu.close`. It also closes when the character dies or your pages are removed. Opening it while RaceMenu is up does nothing.
+
 ## Good to know
 
 - **RaceMenu keeps nothing for you.** Save your values yourself, for example in `vise.storage`, and give them back as `value`.
@@ -158,8 +181,8 @@ From the menu:
 | `racemenu.ready` | `api`, `engine`, `open`, `to`: what `from` was. Comes without `to` when RaceMenu starts or is loaded again. Send your pages then |
 | `racemenu.changed` | `mod`, `page`, `row`, `kind`, `value`, `old`, `option`, `how`, `lead`. For `hair`: `value` is true for put in, `style` its key, `option` its name, `pieces` as `ITEM:VARIANT:SLOT`, parted by commas |
 | `racemenu.pressed` | `mod`, `page`, `row`, `text`, `lead` |
-| `racemenu.opened` | `lead`, `engine` (`"alone"`, or `"body"` with a body mod), `outfits` |
-| `racemenu.closed` | `lead`, `saved` |
+| `racemenu.opened` | `lead`, `engine` (`"alone"`, or `"body"` with a body mod), `outfits`; for a menu of a mod's own `mod` and `page` |
+| `racemenu.closed` | `lead`, `saved`; for a menu of a mod's own `mod` and `page` |
 
 Everybody hears every event, so look at `mod` first. The other `racemenu.` events (`state`, `list`, `look`, `said`, `cmd`, `pics`, `input`,
 `move`, `pointer`) are between the menu and its engine and can change without notice.

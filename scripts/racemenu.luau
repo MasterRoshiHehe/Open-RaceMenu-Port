@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.21.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
+-- RaceMenu for Leonida 0.22.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
 -- pages and rows of their own: docs/API.md.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
@@ -85,11 +85,12 @@ local Addon = {
 	want = nil :: any, -- a list of hairstyles that the engine was asked for
 	showing = false, -- the engine shows a hairstyle that is only looked at
 	take = nil :: any,
+	solo = nil :: any, -- another mod's menu of its own is up, or asked for: { mod, page }. The engine has no part in it
 }
 
 -- To the engine, or to the mod that a row belongs to.
 local function send(line: string)
-	if Addon.take(line) then
+	if Addon.take(line) and (Addon.solo == nil or Addon.outside(line)) then
 		vise.events.emit("racemenu.cmd", { c = line })
 	end
 end
@@ -355,12 +356,16 @@ function Addon.read_state(text: string)
 			new_kv[f[1]] = f[2]
 		end
 	end
+	if Addon.solo then -- nothing of the engine's is in it
+		new_kv = { open = new_kv.open or "0", notice = new_kv.notice or "", engine = new_kv.engine or kv.engine or "", find = Addon.solo.find }
+		new_rows = {}
+	end
 	Outfit.on = new_kv.mode == "outfit"
 	ROW_H = if Outfit.on then 50 else 41
 	kv = new_kv
 	local core = Addon.core
 	core.rows, core.undo, core.redo = new_rows, kv.undo or "", kv.redo or ""
-	core.tabs = if kv.tabs then string.split(kv.tabs, "|") else core.tabs
+	core.tabs = if Addon.solo then {} elseif kv.tabs then string.split(kv.tabs, "|") else core.tabs
 	Addon.build()
 end
 
@@ -369,7 +374,7 @@ function Addon.build()
 	Addon.news = false
 	local all = Addon.merge()
 	for _, own in ipairs(OWN_ROWS) do
-		if Addon.at == nil or (kv.find or "") ~= "" then
+		if Addon.solo == nil and (Addon.at == nil or (kv.find or "") ~= "") then
 			add_own_row(own, all, kv)
 		end
 	end
@@ -405,6 +410,7 @@ type Picker = { id: string, name: string, numbers: { number }, names: { string }
 	pics: { [string]: Pic }, have: number, asked: number, -- asked: until when to wait for them before drawing
 	find: string, show: { number }, -- the lines that the search leaves
 	kinds: { string }, kind: { number }, only: number, -- what the lines can be, what each is (0: neither), what is shown (0: all)
+	calm: boolean?, -- only what is chosen counts, not what the player rests on
 	quiet: boolean, -- the line was chosen by a search, not by the player: it is not put on yet
 	-- The groups of the wardrobe: a line can be a group (`in_group`: the one it is in), and the page shows what is in `way`.
 	tree: boolean, outfits: boolean, groups: { [number]: string }, in_group: { string }, way: string, trail: { string },
@@ -483,7 +489,7 @@ end
 
 local function sel_key(): string
 	return if (kv.find or "") ~= "" then "find" elseif Outfit.on and (kv.page or "") ~= "" then "page"
-		elseif Addon.sub() then Addon.at.key else tostring(ui.tab)
+		elseif Addon.sub() or (Addon.solo and Addon.at) then Addon.at.key else tostring(ui.tab)
 end
 
 -- The chosen row and its place among `rows`.
@@ -1191,11 +1197,16 @@ local function why_not(): string?
 	if ok_dead and dead == true then
 		return "Not while the character is down."
 	end
+	if Addon.solo and ui.open then
+		return nil -- a scene may go black for a moment
+	end
 	local ok_fade, fade = call("CAMERA::IS_SCREEN_FADED_OUT", "->b")
 	if ok_fade and fade == true then
 		return "Not while the screen is black."
 	end
-	if skating then
+	if Addon.solo then
+		return nil
+	elseif skating then
 		return "Put the board away first."
 	end
 	local ok_v, car = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b->b", me, false)
@@ -1271,7 +1282,10 @@ local function on_close()
 	pad.on = false
 	stop_scene(false)
 	log("closed")
-	Addon.tell("closed", { lead = Addon.lead, saved = Addon.saved })
+	local solo = Addon.solo
+	Addon.tell("closed", { lead = Addon.lead, saved = Addon.saved, mod = if solo then solo.mod else nil,
+		page = if solo and Addon.at then Addon.at.id else nil })
+	Addon.solo = nil
 end
 
 -- Something failed: everything goes back to the game, and the log says why.
@@ -1331,7 +1345,7 @@ vise.events.on("racemenu.state", function(payload: any)
 				say(note or "")
 			end
 		elseif ui.asked > 0 then
-			ui.asked = 0
+			ui.asked, Addon.solo = 0, nil
 			say(note or "")
 			log("not opened: " .. (note or ""))
 		end
@@ -1404,7 +1418,7 @@ local function search_in(p: Picker, text: string)
 			continue
 		end
 		local low = string.lower(name .. " " .. (p.kinds[p.kind[i]] or "") .. " " .. (if p.moves then p.moves[i].file or "" else ""))
-		if p.moves == nil then
+		if p.moves == nil and (string.find(low, "-", 1, true) or string.find(low, ".", 1, true) or string.find(low, "'", 1, true)) then
 			low ..= " " .. string.gsub(low, "[%-%.']", " ") -- "bae luxe" finds Bae-Luxe
 		end
 		local _, mark = Fav.of(p, i)
@@ -1732,7 +1746,7 @@ function Addon.row(page: any, p: any): (any, string?)
 		shot = if SHOTS[p.shot] then p.shot else page.shot, behind = if type(p.behind) == "boolean" then p.behind else page.behind,
 		min = Addon.number(p.min) or 0, max = Addon.number(p.max) or 1, step = nil, options = Addon.options(p.options),
 		percent = p.percent == true, unit = Addon.line(p.unit, 12), text = nil, off = p.off == true, ask = p.ask == true,
-		confirm = p.confirm == true, decimals = 2,
+		confirm = p.confirm == true, decimals = 2, calm = p.kind == "list" and p.rest == false,
 	}
 	if (kind == "n" or kind == "b") and a.max <= a.min then
 		return nil, p.id .. ": max must be more than min"
@@ -1800,6 +1814,12 @@ function Addon.on_page(p: any)
 		page.note = Addon.line(p.note, 200)
 		page.shot = if SHOTS[p.shot] then p.shot else "body"
 		page.behind = p.behind == true
+		page.alone = p.alone == true
+		if page.alone then
+			page.into, page.lead = "", "" -- there are no pages of the menu's own, and nobody it is open for
+		end
+		page.menu = Addon.line(p.menu, 24)
+		page.color = if type(p.color) == "string" then string.match(p.color, "^#?(%x%x%x%x%x%x)$") else nil
 		page.from = Addon.line(p.from, 64) -- the running copy of the script, where the library sent it
 		page.old = {} -- a row that is on the page again stays what it was when the menu opened
 		for _, a in ipairs(rows_before) do
@@ -1901,7 +1921,7 @@ function Addon.merge(): { Row }
 	local pages: { any } = {}
 	if not Outfit.on then
 		for _, page in pairs(Addon.pages) do
-			if page.lead == "" or page.lead == kv.lead then
+			if (page.lead == "" or page.lead == kv.lead) and Addon.belongs(page) then
 				table.insert(pages, page)
 			end
 		end
@@ -1909,6 +1929,12 @@ function Addon.merge(): { Row }
 	table.sort(pages, function(a: any, b: any): boolean
 		return if a.order ~= b.order then a.order < b.order else a.key < b.key
 	end)
+	if Addon.solo and (Addon.at == nil or Addon.pages[Addon.at.key] == nil) then
+		Addon.at = nil
+		for _, page in ipairs(pages) do
+			Addon.at = Addon.at or (if page.under == "" then page else nil)
+		end
+	end
 	tabs, Addon.tabs = table.clone(core.tabs), {}
 	local all: { Row } = if Addon.at and find == "" then {} else table.clone(core.rows)
 	local up = tonumber(kv.tab or "") or 0
@@ -1989,6 +2015,36 @@ function Addon.merge(): { Row }
 	return all
 end
 
+-- Whether a page is one of the menu that is up: a mod's own menu has only its pages, and RaceMenu none of those.
+function Addon.belongs(page: any): boolean
+	return if Addon.solo then page.alone and page.mod == Addon.solo.mod else not page.alone
+end
+
+-- The mod whose own menu a page belongs to, or that has one, where the page is not named.
+function Addon.solo_of(mod: string, key: string): any
+	local page = Addon.pages[key]
+	if page then
+		return if page.alone then { mod = page.mod, page = key } else nil
+	end
+	for _, one in pairs(Addon.pages) do
+		if key == "" and one.alone and one.mod == mod then
+			return { mod = mod, page = "" }
+		end
+	end
+	return nil
+end
+
+-- What of a mod's own menu goes out of this script. The engine's work is done here, as far as there is any.
+function Addon.outside(line: string): boolean
+	local f = string.split(line, "\t")
+	if f[1] == "find" then
+		kv.find = f[2] or ""
+		Addon.solo.find = kv.find
+		Addon.build()
+	end
+	return f[1] == "open" or f[1] == "close" or f[1] == "ping" or f[1] == "hello"
+end
+
 -- The page that is up, where it is one below another.
 function Addon.sub(): any
 	return if Addon.at and Addon.at.under ~= "" and not Outfit.on then Addon.at else nil
@@ -2039,12 +2095,14 @@ end
 -- The player, or undo, changes a row, and its mod is told.
 function Addon.put(a: any, v: any, how: string, group: any?): boolean
 	local to = Addon.fit(a, v)
-	if to == nil or to == a.value then
+	if to == nil or (to == a.value and not (a.calm and how == "change")) then
 		return false
 	end
 	local old = a.value
 	a.value, a.text = to, nil
-	if how == "change" or how == "reset" then
+	if a.calm then
+		a.was = to -- choosing is doing: nothing to undo or to put back
+	elseif how == "change" or how == "reset" then
 		Addon.did(a.id, a, old, group)
 	end
 	Addon.news = true
@@ -2066,6 +2124,7 @@ function Addon.open_list(a: any)
 	p.put = function(n)
 		Addon.put(a, n, "change", p)
 	end
+	p.calm = a.calm
 	search_in(p, "")
 	ui.want_list = ""
 	ui.pick = p
@@ -2117,7 +2176,7 @@ function Addon.take(line: string): boolean
 		local dir, size = tonumber(f[3] or "") or 1, tonumber(f[4] or "") or 1
 		if a.kind == "t" then
 			Addon.put(a, not a.value, "change")
-		elseif a.kind == "o" and #a.options > 0 then
+		elseif a.kind == "o" and #a.options > 0 and not a.calm then
 			Addon.put(a, (a.value - 1 + dir) % #a.options + 1, "change")
 		elseif a.kind == "n" then
 			local one = (a.max - a.min) * (if size == 0 then 0.01 elseif size == 2 then 0.1 else 0.04)
@@ -2148,8 +2207,16 @@ function Addon.opened()
 	for _, a in pairs(Addon.rows) do
 		a.was = a.value
 	end
+	local solo = Addon.solo
+	if solo then
+		Addon.ask, solo.find = nil, nil
+	end
 	Addon.build()
-	Addon.tell("opened", { lead = kv.lead or "", engine = kv.engine or "body", outfits = Outfit.on })
+	if solo and solo.page ~= "" and Addon.at and Addon.at.key ~= solo.page then
+		Addon.go(solo.page)
+	end
+	Addon.tell("opened", { lead = kv.lead or "", engine = kv.engine or "body", outfits = Outfit.on, mod = if solo then solo.mod else nil,
+		page = if solo and Addon.at then Addon.at.id else nil })
 end
 
 -- The tab of an engine's page, or of "mod/page".
@@ -2200,6 +2267,9 @@ local function go_tab(n: number, sub: any?)
 	ui.keys = nil
 	ui.scroll = 0
 	kv.find = ""
+	if Addon.solo then
+		Addon.solo.find = nil
+	end
 	Fav.place = ""
 	kv.page = ""
 	Outfit.forget()
@@ -2715,7 +2785,7 @@ function Outfit.options(r: Row?, p: Picker?)
 end
 
 local function leave()
-	if Outfit.on then
+	if Outfit.on or Addon.solo then
 		send("close\tsave") -- as in the wardrobe: what is worn stays on
 		return
 	end
@@ -2869,7 +2939,9 @@ local function list_page(dt: number)
 	end
 	local _, square = Outfit.extra(r, "X")
 	local _, triangle = Outfit.extra(r, "Y")
-	if hits.move and Outfit.on then
+	if Addon.solo and (hits.move or hits.save) then
+		-- Not in a mod's own menu: no animation, and no page of presets.
+	elseif hits.move and Outfit.on then
 		send("redo")
 	elseif hits.move then
 		Outfit.pick_move()
@@ -3186,7 +3258,7 @@ local function pick_page(p: Picker, dt: number)
 		return
 	end
 	local function put(i: number)
-		if p.on ~= i then
+		if p.on ~= i or (p.calm and hits.accept) then
 			p.on = i
 			if p.put then
 				p.put(p.numbers[i])
@@ -3254,7 +3326,7 @@ local function pick_page(p: Picker, dt: number)
 		search_in(p, p.find)
 	elseif hits.reset and Fav.pictured(p) then
 		ask_pictures(p)
-	elseif p.tree then
+	elseif p.tree or p.calm then
 		-- Below: what the player rests on is shown, but not worn.
 	elseif p.rest > 0.3 and n > 0 and not p.quiet and group == nil then
 		put(p.sel) -- resting on a line shows it on the character
@@ -3551,13 +3623,15 @@ local app = {
 }
 
 -- The first question to vi_body; the menu opens when it answers.
-local function ask_open(from: string)
+local function ask_open(from: string, solo: any?)
+	Addon.solo = solo
 	local why = why_not()
 	log(string.format("open pressed (%s): %s", from, why or "asking the engine"))
 	if why == nil then
 		ui.asked = vise.time.clock()
-		send("open")
+		send(if solo then "open\talone" else "open")
 	else
+		Addon.solo = nil
 		say(why)
 	end
 end
@@ -3657,6 +3731,9 @@ function Addon.tick()
 	Addon.sweep()
 	if Addon.news and ui.open then
 		Addon.build()
+		if Addon.solo and Addon.at == nil then
+			send("close\tsave") -- the mod took its pages away
+		end
 	end
 	if Addon.showing and ui.open and (ui.pick == nil or ui.pick.hair == nil) then
 		Addon.showing = false
@@ -3676,7 +3753,9 @@ function Addon.tick()
 		end
 	elseif ui.open then
 		Addon.ask = nil
-		if ask.page ~= "" and not Outfit.on and ui.make == nil then
+		if Addon.solo and ask.page == "" then
+			log("open: the menu of " .. Addon.solo.mod .. " is up")
+		elseif ask.page ~= "" and not Outfit.on and ui.make == nil then
 			local n = Addon.find_tab(ask.page)
 			if n then
 				ui.pick, ui.dialog = nil, nil
@@ -3687,7 +3766,7 @@ function Addon.tick()
 		end
 	elseif not ask.asked and ui.asked == 0 then
 		ask.asked = true
-		ask_open("mod " .. ask.from)
+		ask_open("mod " .. ask.from, Addon.solo_of(ask.from, ask.page))
 	elseif vise.time.clock() - ask.time > 4 then
 		Addon.ask = nil
 	end
@@ -3721,7 +3800,7 @@ local function tick(dt: number)
 		end
 		phone_tick(dt, now)
 		if ui.asked > 0 and now - ui.asked > 3 then
-			ui.asked = 0
+			ui.asked, Addon.solo = 0, nil
 			say("RaceMenu gets no answer. Are racemenu.asi and racemenu_core.asi (or vi_body.asi) in plugins?")
 			log("no answer to open")
 		end
@@ -3746,7 +3825,7 @@ local function tick(dt: number)
 	if not ui.drawn then
 		return
 	end
-	if not scene.on and (Outfit.camera or not Outfit.on or kv.away == "1") then
+	if Addon.solo == nil and not scene.on and (Outfit.camera or not Outfit.on or kv.away == "1") then
 		start_scene()
 	end
 	ui.check += dt
@@ -3776,7 +3855,7 @@ local function tick(dt: number)
 	else
 		list_page(dt)
 	end
-	if ui.keys == nil and ui.make == nil then
+	if ui.keys == nil and ui.make == nil and Addon.solo == nil then
 		if hits.light or hits.shot or math.abs(pad_axis("RX")) > 0.3 or math.abs(pad_axis("RY")) > 0.3
 			or key_down(0x41) or key_down(0x44) or key_down(0x57) or key_down(0x53) then
 			Outfit.camera = true
@@ -3849,6 +3928,10 @@ local Ward = {
 	line = { 0.42, 0.42, 0.47 } :: Ink,
 	text = { 0.88, 0.88, 0.89 } :: Ink,
 	amber = { 0.45, 0.23, 0.00 } :: Ink, -- gold, on white
+	pick = table.clone(WHITE), -- what is chosen
+	ink = table.clone(DARK), -- and what is written on it
+	plain = nil :: any,
+	painted = nil :: string?,
 }
 
 local function rect(x: number, y: number, w: number, h: number, c: Ink, a: number, round: number?)
@@ -3871,11 +3954,38 @@ local function wide(s: string, px: number, weight: number?): number
 	return w / U
 end
 
+-- The colours, or those of a page that brings its own: `hex` in place of the gold and of the white of what is chosen, and
+-- a little of it in the dark behind.
+Ward.plain = { gold = table.clone(GOLD), navy = table.clone(Ward.navy), tab = table.clone(Ward.tab), line = table.clone(Ward.line), amber = table.clone(Ward.amber) }
+function Ward.paint(hex: string?)
+	if hex == Ward.painted then
+		return
+	end
+	Ward.painted = hex
+	local n = tonumber(hex or "", 16) or 0
+	local c: Ink = { math.floor(n / 65536) / 255, math.floor(n / 256) % 256 / 255, n % 256 / 255 }
+	local light = 0.299 * c[1] + 0.587 * c[2] + 0.114 * c[3] > 0.6
+	local plain = Ward.plain
+	for i = 1, 3 do
+		local function mix(a: number, part: number): number
+			return a + (c[i] - a) * part
+		end
+		Ward.pick[i] = if hex then c[i] else WHITE[i]
+		Ward.ink[i] = if hex and not light then WHITE[i] else DARK[i]
+		GOLD[i] = if hex then mix(1, if light then 1 else 0.6) else plain.gold[i]
+		Ward.amber[i] = if hex and not light then mix(1, 0.2) else plain.amber[i]
+		Ward.navy[i] = if hex then mix(plain.navy[i], 0.16) * 0.8 else plain.navy[i]
+		Ward.tab[i] = if hex then mix(plain.tab[i], 0.22) else plain.tab[i]
+		Ward.line[i] = if hex then mix(plain.line[i], 0.3) else plain.line[i]
+	end
+end
+
 -- The chosen line: white, and thinner towards its end.
 function Ward.chosen(x: number, y: number, w: number, h: number)
-	rect(x, y, w * 0.5, h, WHITE, 1)
-	fade(x + w * 0.5, y, w * 0.5, h, WHITE, 1, 0.58)
-	g.draw_rect_outline(x * U, y * U, w * U, h * U, WHITE[1], WHITE[2], WHITE[3], 0.5, 0, 1 * U)
+	local c = Ward.pick
+	rect(x, y, w * 0.5, h, c, 1)
+	fade(x + w * 0.5, y, w * 0.5, h, c, 1, 0.58)
+	g.draw_rect_outline(x * U, y * U, w * U, h * U, c[1], c[2], c[3], 0.5, 0, 1 * U)
 end
 
 -- A leaning box, for the tabs.
@@ -4048,7 +4158,7 @@ local function slider(r: Row, x: number, y: number, w: number, hot: boolean, a: 
 	local function at(v: number): number
 		return x + w * clamp((v - r.min) / span, 0, 1)
 	end
-	local ink, gold = if hot then DARK else WHITE, if hot then Ward.amber else GOLD
+	local ink, gold = if hot then Ward.ink else WHITE, if hot then Ward.amber else GOLD
 	rect(x, y + 17, w, 3, ink, 0.25 * a, 1.5)
 	local from, to = at(r.base), at(r.at)
 	rect(math.min(from, to), y + 17, math.abs(to - from), 3, if has(r, "c") then gold else ink, 0.85 * a, 1.5)
@@ -4057,14 +4167,14 @@ local function slider(r: Row, x: number, y: number, w: number, hot: boolean, a: 
 		rect(at(r.was) - 1, y + 13, 2, 11, gold, 0.6 * a) -- where it was
 	end
 	local k = if hot then 15 else 11
-	rect(to - k / 2, y + 18.5 - k / 2, k, k, if hot then DARK else GREY, a, k / 2)
+	rect(to - k / 2, y + 18.5 - k / 2, k, k, if hot then Ward.ink else GREY, a, k / 2)
 end
 
 -- The star of a line: gold on a favourite, grey where the pointer or the choice is. A click on it marks the line.
 function Fav.draw(x: number, y: number, on: boolean, near: boolean, click: () -> (), dark: boolean?)
 	local over = ui.mouse and not covered() and mouse.x >= x - 3 and mouse.x < x + 23 and mouse.y >= y - 5 and mouse.y < y + 25
 	if on or near then
-		local c = if on then (if dark then Ward.amber else GOLD) elseif dark then DARK else WHITE
+		local c = if on then (if dark then Ward.amber else GOLD) elseif dark then Ward.ink else WHITE
 		g.draw_image("racemenu/star.png", x * U, y * U, 20 * U, 20 * U, c[1], c[2], c[3], if on then 1 elseif over then 0.8 else 0.3)
 	end
 	zone(x - 3, y - 5, 26, 30, click)
@@ -4094,7 +4204,7 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 		end
 		fade(x, y + ROW_H - 1, w, 1, WHITE, 0.17, 0.02)
 	end
-	local ink, soft = if hot then DARK else Ward.text, if hot then DARK else GREY
+	local ink, soft = if hot then Ward.ink else Ward.text, if hot then Ward.ink else GREY
 	local mark = if has(r, "c") then (if hot then Ward.amber else GOLD) else ink
 	local tx, ty = x + 30, y + ROW_H / 2 - 13.5
 	if r.kind == "b" then
@@ -4126,7 +4236,7 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 		text(x + w - 18, ty + 1, r.value, 22, mark, a, 0, 2)
 	else
 		-- The name and the value share the line; the shorter one leaves its room to the other.
-		local plain = r.kind == "a" or r.kind == "i" or r.kind == "f" or r.kind == "p" or (Outfit.on and r.kind == "o")
+		local plain = r.kind == "a" or r.kind == "i" or r.kind == "f" or r.kind == "p" or (r.kind == "o" and (Outfit.on or (r.addon ~= nil and r.addon.calm)))
 		local all = w - 48 - (if plain then 24 else 54)
 		local value = if r.kind == "m" then MOVES[ui.move][1] elseif r.kind == "l" then LIGHT_NAMES[ui.light] else r.value
 		value = fit(value, 22, math.max(if plain then 210 else 250, all - wide(r.name, 24)))
@@ -4337,14 +4447,16 @@ local function panel_head(title: string)
 		Outfit.head()
 		return
 	end
-	text(PX + 22, 64, string.upper(kv.lead or ""), 38, WHITE, 1, 2)
+	local solo = Addon.solo
+	local own = if solo and Addon.at then Addon.root(Addon.at).menu else ""
+	text(PX + 22, 64, string.upper(if solo then (if own ~= "" then own else solo.mod) else kv.lead or ""), 38, WHITE, 1, 2)
 	-- A click on the name leads to the wardrobe menu.
 	local w = wide("RACEMENU", 19, 1)
 	local x = PX + PW - 22 - w
-	local leads = ui.pick == nil and kv.engine ~= "alone" -- the wardrobe menu is the body mod's
+	local leads = ui.pick == nil and kv.engine ~= "alone" and solo == nil -- the wardrobe menu is the body mod's
 	local over = leads and ui.mouse and not covered() and mouse.x >= x - 10 and mouse.x < x + w + 10
 		and mouse.y >= 66 and mouse.y < 108
-	text(PX + PW - 22, 78, "RACEMENU", 19, if over then WHITE else GREY, 1, 1, 2)
+	text(PX + PW - 22, 78, if solo then "" else "RACEMENU", 19, if over then WHITE else GREY, 1, 1, 2)
 	if leads then
 		zone(x - 10, 66, w + 20, 42, function()
 			send("wardrobe")
@@ -4361,14 +4473,15 @@ local function panel_head(title: string)
 		local cx = PX + 44 + step * (i - skip - 0.5)
 		local over = ui.pick == nil and not on and ui.mouse and not covered() and math.abs(mouse.x - cx) < step / 2
 			and mouse.y >= 112 and mouse.y < 164
-		Ward.lean(cx - step / 2 - 1, 120, step - 1, 36, if on then WHITE else Ward.tab, if on then 1 elseif over then 1 else 0.8)
-		local ink, shine = if on then DARK else WHITE, if on or over then 1 else 0.62
+		Ward.lean(cx - step / 2 - 1, 120, step - 1, 36, if on then Ward.pick else Ward.tab, if on then 1 elseif over then 1 else 0.8)
+		local ink, shine = if on then Ward.ink else WHITE, if on or over then 1 else 0.62
 		local page = Addon.tabs[i - #Addon.core.tabs]
 		local icon = if page then page.icon else "racemenu/" .. string.lower(name) .. ".png"
 		local ok = icon ~= "" and g.draw_image(icon, (cx - s / 2) * U, (138 - s / 2) * U, s * U, s * U,
 			ink[1], ink[2], ink[3], shine)
 		if ok == false then
-			text(cx, 138 - s / 2, string.sub(name, 1, 2), 20, ink, shine, 2, 1)
+			local whole_name = wide(name, 18, 1) < step - 20
+			text(cx, if whole_name then 128 else 138 - s / 2, if whole_name then name else string.sub(name, 1, 2), if whole_name then 18 else 20, ink, shine, if whole_name then 1 else 2, 1)
 		end
 		if ui.pick == nil then
 			zone(cx - step / 2, 112, step, 52, function()
@@ -4379,10 +4492,12 @@ local function panel_head(title: string)
 			end
 		end
 	end
-	button("LT", PX + 10, 125)
-	button("RT", PX + PW - 44, 125)
-	button_zone("LT", PX, 112, 44, 52)
-	button_zone("RT", PX + PW - 44, 112, 44, 52)
+	if #tabs > 1 then
+		button("LT", PX + 10, 125)
+		button("RT", PX + PW - 44, 125)
+		button_zone("LT", PX, 112, 44, 52)
+		button_zone("RT", PX + PW - 44, 112, 44, 52)
+	end
 	local t = string.upper(title)
 	local tw = wide(t, 28, 1)
 	text(PX + PW / 2, 182, t, 28, WHITE, 1, 1, 1)
@@ -4459,7 +4574,9 @@ local function draw_list()
 			table.insert(list, { "A", "Select" })
 		elseif r.kind == "o" or r.kind == "m" then
 			table.insert(list, { "A", "List" })
-			table.insert(list, { "LR", "Change" })
+			if not (r.addon and r.addon.calm) then
+				table.insert(list, { "LR", "Change" })
+			end
 		elseif r.kind == "n" then
 			table.insert(list, { "LR", "Change" })
 			table.insert(list, { "LB", "Fine" })
@@ -4507,16 +4624,20 @@ local function draw_list()
 	if (kv.bare or "") ~= "" then
 		table.insert(list, bare_hint())
 	end
-	table.insert(list, move_hint())
+	if Addon.solo == nil then
+		table.insert(list, move_hint())
+	end
 	if r then
 		local what = if Fav.has("rows", Fav.row(r)) then "Remove favourite" else "Favourite"
 		table.insert(list, if ui.pad then { "LB", what, "A" } else { "STAR", what })
 	end
 	table.insert(list, { "VIEW", "Search" })
-	table.insert(list, { "MENU", "Presets" })
-	table.insert(list, { "RS", "Camera" })
-	table.insert(list, { "R3", "View" })
-	table.insert(list, { "L3", "Light: " .. string.lower(LIGHT_NAMES[ui.light]) })
+	if Addon.solo == nil then
+		table.insert(list, { "MENU", "Presets" })
+		table.insert(list, { "RS", "Camera" })
+		table.insert(list, { "R3", "View" })
+		table.insert(list, { "L3", "Light: " .. string.lower(LIGHT_NAMES[ui.light]) })
+	end
 	table.insert(list, { "B", if find_text ~= "" or Addon.sub() then "Back" else "Done" })
 	hints(list)
 end
@@ -4603,7 +4724,7 @@ local function draw_pick(p: Picker)
 		end)
 		local more = p.numbers[i] == Addon.MORE
 		local out = p.hair and not more and not p.hair.adding and not p.hair.has[p.hair.keys[i]] -- taken out just now
-		local ink = if not hot then (if out then GREY else Ward.text) elseif grid then WHITE else DARK
+		local ink = if not hot then (if out then GREY else Ward.text) elseif grid then WHITE else Ward.ink
 		local is_on = if p.tree then Outfit.worn(p.marks[i]) elseif p.hair then not more and p.groups[i] == nil and p.hair.has[p.hair.keys[i]] else i == p.on
 		local star = Fav.has(Fav.of(p, i))
 		local function flip()
@@ -4716,8 +4837,8 @@ local function draw_pick(p: Picker)
 		hints(list)
 		return
 	end
-	local list = { { "A", if p.moves and p.groups[p.sel] then "Select" else "Take it" },
-		{ "B", if p.find ~= "" then "Show all" elseif #p.trail > 0 then "Back" else "Leave it as it was" }, { "VIEW", "Search" } }
+	local list = { { "A", if p.calm or (p.moves and p.groups[p.sel]) then "Select" else "Take it" },
+		{ "B", if p.find ~= "" then "Show all" elseif #p.trail > 0 then "Back" elseif p.calm then "Back" else "Leave it as it was" }, { "VIEW", "Search" } }
 	local more = p.numbers[p.sel] == Addon.MORE or p.groups[p.sel] ~= nil
 	if p.hair then
 		local own = p.hair.has[p.hair.keys[p.sel]]
@@ -4744,7 +4865,9 @@ local function draw_pick(p: Picker)
 	if (kv.bare or "") ~= "" then
 		table.insert(list, bare_hint())
 	end
-	table.insert(list, { "RS", "Camera" })
+	if Addon.solo == nil then
+		table.insert(list, { "RS", "Camera" })
+	end
 	hints(list)
 end
 
@@ -4777,10 +4900,10 @@ local function draw_dialog(d: Dialog)
 		end, function()
 			d.sel = i
 		end)
-		local ink = if i == d.sel then DARK else Ward.text
+		local ink = if i == d.sel then Ward.ink else Ward.text
 		text(x + 46, oy + 7, o.label, 22, ink, 1)
 		if o.now then
-			text(x + 476, oy + 9, fit(o.now, 19, 250), 19, if i == d.sel then DARK else GREY, 1, 0, 2)
+			text(x + 476, oy + 9, fit(o.now, 19, 250), 19, if i == d.sel then Ward.ink else GREY, 1, 0, 2)
 		end
 	end
 	hints({ { "A", "Select" }, { "B", "Back" } })
@@ -4848,6 +4971,7 @@ end
 local function draw_menu()
 	zones = {}
 	clip_top, clip_end = 0, 1080
+	Ward.paint(if Addon.at and not Outfit.on then Addon.at.color else nil)
 	LIST_Y, FIND_Y = if Outfit.on then 204 else 284, if Outfit.on then 142 else 226
 	if Outfit.on then
 		-- Nothing of the wardrobe's own page may shine through.
@@ -4869,7 +4993,7 @@ local function draw_menu()
 	else
 		draw_list()
 	end
-	if not Outfit.on then
+	if not Outfit.on and Addon.solo == nil then
 		draw_names()
 	end
 	if ui.keys and not ui.keys.inline then
