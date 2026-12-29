@@ -119,7 +119,7 @@ the character; when the list closes, the engine puts back what was worn, also wh
 whole list, where a press puts a style in or takes it out, as many as the player likes. In the short list a press takes one out.
 
 `only` holds `"ITEM:VARIANT"` or `"ITEM"`, in hex; at most 3000. `style` has `key` (that text), `name`, `item`, `variant` and `pieces`: every piece it puts on, each
-with `item`, `variant` and `slot`, the hair and the flowers or bands that belong to it. The row counts its styles unless you give a `text`. These
+with `item`, `variant` and `slot`, the hair and the bands that belong to it. A hair colour is never among them (0.20.3): the same hair in many colours is one line, and the player keeps the colour worn. The row counts its styles unless you give a `text`. These
 choices are kept at once: undo, and "undo everything", leave them alone. With an older engine behind the menu the row says that it needs a newer one.
 
 ## Good to know

@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.20.1: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
+-- RaceMenu for Leonida 0.20.3: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
 -- pages and rows of their own: docs/API.md.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
@@ -1373,11 +1373,12 @@ local function search_in(p: Picker, text: string)
 	local more = p.hair and p.numbers[1] == Addon.MORE
 	local words = string.split(string.lower(text), " ")
 	-- Without a search the page has the groups and the pieces of the group it is in.
-	local by_group = p.tree and text == "" and p.only == 0
+	local tree = p.tree or next(p.groups) ~= nil
+	local by_group = tree and text == "" and p.only == 0
 	for i, name in ipairs(p.names) do
 		if more and i == 1 then
 			continue
-		elseif p.tree and (by_group or p.groups[i]) then
+		elseif tree and (by_group or p.groups[i]) then
 			if by_group and p.in_group[i] == p.way then
 				table.insert(if p.groups[i] == nil and starred[select(2, Fav.of(p, i))] then p.show else rest, i)
 			end
@@ -1438,7 +1439,7 @@ function Outfit.enter(p: Picker, way: string, from: string?)
 		end
 	end
 	for _, i in ipairs(p.show) do
-		if p.groups[i] == nil and Outfit.worn(p.marks[i]) then
+		if p.tree and p.groups[i] == nil and Outfit.worn(p.marks[i]) then
 			p.sel = i
 			return
 		end
@@ -1446,10 +1447,11 @@ function Outfit.enter(p: Picker, way: string, from: string?)
 end
 
 -- Gives the list a line for each of its groups. vi_body names a group with the way to it: "Denim>Default".
+-- The list of hairstyles to add has groups too, but is no tree of the wardrobe.
 function Outfit.plant(p: Picker)
 	local known: { [string]: boolean } = {}
 	local n = #p.names
-	p.tree = true
+	p.tree = p.hair == nil
 	local used: { [string]: boolean } = {} -- a group that has nothing the player owns is left out, as in the wardrobe
 	for i = 1, n do
 		p.in_group[i] = p.kinds[p.kind[i]] or ""
@@ -1470,7 +1472,7 @@ function Outfit.plant(p: Picker)
 	end
 	local worn: string? = nil
 	for i, mark in ipairs(p.marks) do
-		if worn == nil and p.groups[i] == nil and Outfit.worn(mark) then
+		if p.tree and worn == nil and p.groups[i] == nil and Outfit.worn(mark) then
 			worn = p.in_group[i]
 		end
 	end
@@ -2215,6 +2217,18 @@ function Addon.styles(list: { string }): { string }
 	return out
 end
 
+-- The pieces of a style without a hair colour: a mod gets the hairstyle, and the player keeps the colour.
+Addon.COLOUR = "83BC550A"
+function Addon.uncoloured(pieces: string): string
+	local out = {}
+	for _, one in ipairs(string.split(pieces, ",")) do
+		if string.sub(one, -8) ~= Addon.COLOUR then
+			table.insert(out, one)
+		end
+	end
+	return table.concat(out, ",")
+end
+
 function Addon.hairs(id: string, adding: boolean, back: boolean)
 	Addon.want = { id = id, adding = adding, back = back, time = vise.time.clock() }
 	send("list\thair\tpieces")
@@ -2224,18 +2238,22 @@ function Addon.hair_list(text: string)
 	local want = Addon.want
 	Addon.want = nil
 	local a = Addon.rows[want.id]
-	local id, key = string.match(text, "^([^\t\n]+)\t%d+\t?([^\t\n]*)")
+	local id, key, kinds = string.match(text, "^([^\t\n]+)\t%d+\t?([^\t\n]*)\t?([^\n]*)")
 	if a == nil or id == nil or not ui.open then
 		return
 	end
 	local p = new_picker(id, if want.adding then a.add else a.name)
-	local h = { id = want.id, adding = want.adding, keys = {} :: { string }, pieces = {} :: { string }, has = {} :: { [string]: boolean }, shown = 0 }
+	local h = { id = want.id, adding = want.adding, keys = {} :: { string }, pieces = {} :: { string }, has = {} :: { [string]: boolean }, shown = 0,
+		same = {} :: { [string]: { string } } } -- the lines left out, by the one that stands for them
 	p.key, p.hair, p.on = key or "", h, 0
-	local function line(number: number, name: string, mark: string, style: string, pieces: string)
+	if want.adding and (kinds or "") ~= "" then -- whose hair it is: "Female>Player"; an older engine does not say
+		p.kinds = string.split(kinds :: string, "|")
+	end
+	local function line(number: number, name: string, mark: string, style: string, pieces: string, kind: string?)
 		table.insert(p.numbers, number)
 		table.insert(p.names, name)
 		table.insert(p.marks, mark)
-		table.insert(p.kind, 0)
+		table.insert(p.kind, tonumber(kind or "") or 0)
 		table.insert(h.keys, style)
 		table.insert(h.pieces, pieces)
 	end
@@ -2247,6 +2265,7 @@ function Addon.hair_list(text: string)
 		own[style] = true
 	end
 	local twice: { [string]: number } = {}
+	local first: { [string]: string } = {} -- by the pieces: the same hair in many colours is one line
 	local known = false
 	for _, one in ipairs(string.split(text, "\n")) do
 		local f = string.split(one, "\t")
@@ -2255,9 +2274,15 @@ function Addon.hair_list(text: string)
 			local times = (twice[f[2]] or 0) + 1 -- as in racemenu.list: the pictures are the same
 			twice[f[2]] = times
 			local style = f[5]
-			h.has[style] = own[style] or own[string.sub(style, 1, 8)] or false
-			if string.sub(style, 1, 8) ~= "00000000" and (want.adding or h.has[style]) then
-				line(tonumber(f[1]) or 0, f[2], if times > 1 then f[2] .. " #" .. times else f[2], style, f[6])
+			local pieces = Addon.uncoloured(f[6])
+			local has = own[style] or own[string.sub(style, 1, 8)] or false
+			local same = if pieces ~= "" then first[pieces] else nil
+			if same then
+				h.has[same] = h.has[same] or has
+				table.insert(h.same[same], style)
+			elseif string.sub(style, 1, 8) ~= "00000000" and (want.adding or has) then
+				first[pieces], h.same[style], h.has[style] = style, { style }, has
+				line(tonumber(f[1]) or 0, f[2], if times > 1 then f[2] .. " #" .. times else f[2], style, pieces, f[3])
 			end
 		end
 	end
@@ -2267,7 +2292,11 @@ function Addon.hair_list(text: string)
 	end
 	p.sel = if not want.adding and not want.back and #p.names > 1 then 2 else 1
 	p.start = p.sel
-	search_in(p, "")
+	if #p.kinds > 0 then
+		Outfit.plant(p)
+	else
+		search_in(p, "")
+	end
 	if #p.show == 0 then
 		return
 	end
@@ -2291,8 +2320,11 @@ function Addon.hair_flip(p: Picker, i: number)
 		table.insert(a.options, style)
 	else
 		for n = #a.options, 1, -1 do
-			if a.options[n] == style or a.options[n] == string.sub(style, 1, 8) then
-				table.remove(a.options, n)
+			for _, one in ipairs(h.same[style] or { style }) do
+				if a.options[n] == one or a.options[n] == string.sub(one, 1, 8) then
+					table.remove(a.options, n)
+					break
+				end
 			end
 		end
 	end
@@ -2931,7 +2963,7 @@ local GRID, CELL, CELL_H = 4, 150, 204 -- pictures in a row, and the room for on
 
 -- What the list shows next: everything, one kind after the other, the favourites.
 function Fav.next_kind(p: Picker): number
-	if p.tree then -- its groups are pages
+	if p.tree or next(p.groups) then -- its groups are pages
 		return if p.only == 0 and #Fav.list((Fav.of(p, 1))) > 0 then #p.kinds + 1 else 0
 	end
 	local last = #p.kinds + (if #Fav.list((Fav.of(p, 1))) > 0 then 1 else 0)
@@ -2943,22 +2975,32 @@ function Fav.kind_name(p: Picker, only: number): string
 end
 
 local function has_grid(p: Picker): boolean
-	return p.have > 0
+	return p.have > 0 and p.groups[p.show[1] or 0] == nil
 end
 
 function Addon.hair_page(p: Picker)
 	local h, i = p.hair, p.sel
 	local some = #p.show > 0
 	local more = p.numbers[i] == Addon.MORE
+	local group = p.groups[i]
 	if hits.bare then
 		h.shown, Addon.showing = 0, false -- the engine has put the old hair back first
 	end
 	if hits.accept and some and more then
 		Addon.hairs(h.id, true, false)
+	elseif hits.accept and some and group then
+		table.insert(p.trail, p.way)
+		Outfit.enter(p, group)
 	elseif hits.accept and some then
 		Addon.hair_flip(p, i)
+	elseif hits.back and #p.kinds > 0 and (p.find ~= "" or p.only ~= 0) then
+		p.only = 0
+		Outfit.enter(p, p.way)
 	elseif hits.back and p.find ~= "" then
 		search_in(p, "")
+	elseif hits.back and #p.trail > 0 then
+		local from = p.way
+		Outfit.enter(p, table.remove(p.trail) :: string, from)
 	elseif hits.back and h.adding then
 		Addon.hairs(h.id, false, true)
 	elseif hits.back then
@@ -2966,16 +3008,16 @@ function Addon.hair_page(p: Picker)
 		fresh_buttons()
 	elseif hits.find then
 		find()
-	elseif (hits.star or (hits.undo and ui.pad)) and some and not more then
+	elseif (hits.star or (hits.undo and ui.pad)) and some and not more and group == nil then
 		Fav.flip_line(p, i)
 	elseif hits.redo and Fav.next_kind(p) ~= p.only then
 		p.only = Fav.next_kind(p)
 		search_in(p, p.find)
-	elseif hits.reset and h.adding then
+	elseif hits.reset and h.adding and group == nil then
 		ask_pictures(p)
 	elseif p.rest > 0.3 and some and not p.quiet and h.shown ~= i then
 		h.shown = i
-		if not more then
+		if not more and group == nil then
 			Addon.showing = true
 			send("show\t" .. p.id .. "\t" .. p.numbers[i])
 		elseif Addon.showing then
@@ -4434,7 +4476,7 @@ local function draw_pick(p: Picker)
 		local more = p.numbers[i] == Addon.MORE
 		local out = p.hair and not more and not p.hair.adding and not p.hair.has[p.hair.keys[i]] -- taken out just now
 		local ink = if not hot then (if out then GREY else Ward.text) elseif grid then WHITE else DARK
-		local is_on = if p.tree then Outfit.worn(p.marks[i]) elseif p.hair then not more and p.hair.has[p.hair.keys[i]] else i == p.on
+		local is_on = if p.tree then Outfit.worn(p.marks[i]) elseif p.hair then not more and p.groups[i] == nil and p.hair.has[p.hair.keys[i]] else i == p.on
 		local star = Fav.has(Fav.of(p, i))
 		local function flip()
 			Fav.flip_line(p, i)
@@ -4499,7 +4541,7 @@ local function draw_pick(p: Picker)
 	end
 	if grid and #p.show > 0 then
 		text(PX + 6, 936, fit(p.names[p.sel], 22, PW - 60 - wide(count, 20), 1), 22, WHITE, 1, 1)
-	elseif Fav.pictured(p) and p.have == 0 then
+	elseif Fav.pictured(p) and p.have == 0 and p.groups[p.sel] == nil then
 		text(PX + 22, 938, "No pictures of these yet.", 20, GOLD, 0.95)
 	end
 	if covered() then
@@ -4528,15 +4570,15 @@ local function draw_pick(p: Picker)
 		return
 	end
 	local list = { { "A", "Take it" }, { "B", if p.find ~= "" then "Show all" else "Leave it as it was" }, { "VIEW", "Search" } }
-	local more = p.numbers[p.sel] == Addon.MORE
+	local more = p.numbers[p.sel] == Addon.MORE or p.groups[p.sel] ~= nil
 	if p.hair then
 		local own = p.hair.has[p.hair.keys[p.sel]]
-		list = { { "B", if p.find ~= "" then "Show all" else "Back" }, { "VIEW", "Search" } }
+		list = { { "B", if p.find ~= "" or (p.only ~= 0 and next(p.groups) ~= nil) then "Show all" else "Back" }, { "VIEW", "Search" } }
 		if #p.show > 0 then
 			table.insert(list, 1, { "A", if more then "Select" elseif own then "Take out" elseif p.hair.adding then "Add" else "Put back" })
 		end
 	end
-	if Fav.pictured(p) and (p.hair == nil or p.hair.adding) then
+	if Fav.pictured(p) and (p.hair == nil or p.hair.adding) and p.groups[p.sel] == nil then
 		table.insert(list, { "X", if p.have == 0 then "Make pictures" else "Pictures" })
 	end
 	if not Outfit.on then
