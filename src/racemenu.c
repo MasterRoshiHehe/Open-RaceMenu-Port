@@ -37,6 +37,7 @@
 #include "gate.h"
 #include "pointer.h"
 #include "her.h"
+#include "anims.h"
 #include "pics.h"
 
 #define RM_VERSION "0.8.1"
@@ -49,7 +50,7 @@ typedef void (*fn_send)(const unsigned char *text, size_t len);
 typedef size_t (*fn_read)(unsigned int what, unsigned int *seen, unsigned char *out, size_t room);
 
 static const vise_host_api_v1 *g_host;
-static vise_handle_t g_tick, g_sub, g_sub_move, g_sub_pics, g_sub_pointer;
+static vise_handle_t g_tick, g_sub, g_sub_move, g_sub_pics, g_sub_pointer, g_sub_anims;
 static fn_send g_send;
 static fn_read g_read;
 static int g_wrong;          /* an engine is there, but its interface is another one */
@@ -700,12 +701,40 @@ static void VISE_CALL on_cmd(void *user, vise_str_view_t name, vise_str_view_t p
     }
 }
 
-static char g_move[96];            /* the last move that was asked for; the tick starts it */
+static char g_move[320];           /* the last move that was asked for; the tick starts it */
 static void VISE_CALL on_move(void *user, vise_str_view_t name, vise_str_view_t payload)
 {
     (void)user; (void)name;
     int n = payload.data ? rm_parse_cmd(payload.data, payload.len, g_move, sizeof g_move - 1) : -1;
     g_move[n > 0 && g_open ? n : 0] = 0;
+}
+static unsigned int g_anims_known;
+static int g_anims;                 /* the lists of animations are asked for; the tick reads them */
+static void VISE_CALL on_anims(void *user, vise_str_view_t name, vise_str_view_t payload)
+{
+    char line[16];
+    (void)user; (void)name;
+    int n = payload.data ? rm_parse_cmd(payload.data, payload.len, line, sizeof line - 1) : -1;
+    line[n > 0 ? n : 0] = 0;
+    g_anims_known = (unsigned int)strtoul(line, NULL, 16);
+    g_anims = 1;
+}
+static void tell_anims(void)
+{
+    static unsigned int number;
+    vise_str_view_t name = { "racemenu.anims", 14 };
+    char *text = anims_read(her_has_dict, g_anims_known);
+    if (!text) return;
+    send_parts(name, ++number, (const unsigned char *)text, strlen(text), VISE_EVENT_EMIT_DEFERRED);
+    free(text);
+}
+static void tell_tried(const char *move, const char *how) /* names of the game's files: plain letters, checked when read */
+{
+    anims_tried(move, how);
+    char json[300];
+    int n = snprintf(json, sizeof json, "{\"n\":\"%s\",\"h\":\"%s\"}", move, how);
+    vise_str_view_t name = { "racemenu.tried", 14 }, p = { json, (size_t)n };
+    if (n > 0 && (size_t)n < sizeof json && !strpbrk(move, "\\\"")) g_host->emit_event(g_host->ctx, name, p, VISE_EVENT_EMIT_DEFERRED);
 }
 static void VISE_CALL on_pointer(void *user, vise_str_view_t name, vise_str_view_t payload)
 {
@@ -757,6 +786,7 @@ static void VISE_CALL on_tick(void *user, double dt)
     carry(1);
     carry(2);
     tell_pics();
+    if (g_anims) { g_anims = 0; tell_anims(); }
     tick_input();
     if (g_move[0]) { her_move(g_move); g_move[0] = 0; }
     her_tick(g_open && (LONG64)GetTickCount64() - g_word <= 4000);
@@ -784,11 +814,15 @@ __declspec(dllexport) vise_status_t VISE_CALL vise_plugin_init(const vise_host_a
     if (HAS(invoke_native)) her_bind(host, her_log);
     else logf_(VISE_LOG_WARN, "racemenu: this VISE has no natives: no protection and no moves");
     her_says = tell_player;
+    her_tried = tell_tried;
+    anims_bind(her_log);
     pics_bind(her_log, input_window);
     vise_str_view_t ev_pics = { "racemenu.pics.cmd", 17 };
     host->subscribe_event(host->ctx, ev_pics, on_pics, NULL, &g_sub_pics);
     vise_str_view_t ev_pointer = { "racemenu.pointer", 16 };
     host->subscribe_event(host->ctx, ev_pointer, on_pointer, NULL, &g_sub_pointer);
+    vise_str_view_t ev_anims = { "racemenu.anims.ask", 18 };
+    host->subscribe_event(host->ctx, ev_anims, on_anims, NULL, &g_sub_anims);
     host->subscribe_event(host->ctx, ev_move, on_move, NULL, &g_sub_move);
     vise_status_t a = host->subscribe_event(host->ctx, ev, on_cmd, NULL, &g_sub);
     vise_status_t b = a == VISE_OK ? host->register_tick(host->ctx, on_tick, NULL, &g_tick) : a;
@@ -809,6 +843,7 @@ __declspec(dllexport) void VISE_CALL vise_plugin_shutdown(const vise_host_api_v1
     if (HAS(unsubscribe_event) && vise_handle_valid(g_sub_move)) host->unsubscribe_event(host->ctx, g_sub_move);
     if (HAS(unsubscribe_event) && vise_handle_valid(g_sub_pics)) host->unsubscribe_event(host->ctx, g_sub_pics);
     if (HAS(unsubscribe_event) && vise_handle_valid(g_sub_pointer)) host->unsubscribe_event(host->ctx, g_sub_pointer);
+    if (HAS(unsubscribe_event) && vise_handle_valid(g_sub_anims)) host->unsubscribe_event(host->ctx, g_sub_anims);
     if (HAS(unregister_tick) && vise_handle_valid(g_tick)) host->unregister_tick(host->ctx, g_tick);
     set_open(0);
     her_tick(0);

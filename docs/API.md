@@ -185,3 +185,8 @@ size_t racemenu_read(unsigned what, unsigned *seen, unsigned char *out, size_t r
 
 The first engine with version 1 is taken. `core/crates/vi-body/src/wardrobe_studio/race_menu.rs` is the example to follow; its `write_state`
 writes the lines that `scripts/racemenu.luau` reads. `racemenu_core.asi` stands aside only for `vi_body.asi`.
+
+## Animations to look at
+
+Put one text file per mod in `scripts/racemenu/animations`; the format is in the README.md there. RaceMenu shows them under
+Animation > Test and keeps in `tried.tsv` which ones played (0.21.0).

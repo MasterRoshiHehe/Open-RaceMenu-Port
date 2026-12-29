@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.20.3: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
+-- RaceMenu for Leonida 0.21.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
 -- pages and rows of their own: docs/API.md.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
@@ -149,6 +149,10 @@ local ROW_H, HEAD_H = 41, 52
 
 -- The outfit menu is these pages too: vi_body says which menu is up. It lies over the game's own wardrobe page.
 local Outfit = {
+	tests = {} :: { any }, tests_id = "", -- animations to look at: see Outfit.pick_move
+	tried = {} :: { [string]: string }, -- how each of them went
+	GOOD = { 0.45, 0.85, 0.50 }, BAD = { 0.95, 0.42, 0.38 }, -- the colours for it
+	cut_of = "", cut = 0, -- where the name of one is broken into two lines
 	on = false,
 	camera = false, -- the player turned the view, so it is ours; before that the wardrobe's own camera stays
 	turn = 0, -- L1 or R1 was pressed: the tab before or after this one
@@ -214,12 +218,26 @@ local function set_lead_moves(lead: string)
 			table.insert(MOVES, m)
 		end
 	end
+	for _, m in ipairs(Outfit.tests) do
+		table.insert(MOVES, m)
+	end
+end
+
+-- The group of the list that a move is in.
+function Outfit.move_group(m: any): string
+	return m.group or if type(m[2]) == "string" then "Moving" elseif m[4] then "Gestures"
+		elseif string.sub(m[3], 1, 6) == "dance@" then "Dancing" else "Standing"
 end
 
 -- "still", or: scenario, dictionary, clip and the name for the log.
-local function move_words(m: Move, lead: string): string
+local function move_words(m: any, lead: string): string
 	if type(m[2]) == "string" then
 		return m[2]
+	elseif m.kind == "clip" then
+		local dict, clip = string.match(m.file, "^([^/]+)/(.+)$")
+		return string.format("0x00000000 %08x %08x\t%s", vise.joaat(dict) % 4294967296, vise.joaat(clip) % 4294967296, m.file)
+	elseif m.kind then
+		return string.format(if m.kind == "face" then "face %08x\t%s" else "0x%08x\t%s", vise.joaat(m.file) % 4294967296, m.file)
 	end
 	local dict = if m[4] then string.format(TALK, m[3]) else string.format(STAND, (string.gsub(m[3], "%*", if lead == "Lucia" then "female_a" else "male_a")))
 	return string.format("0x%08x %08x %08x\t%s", m[2], vise.joaat(dict) % 4294967296, vise.joaat(m[4] or "base") % 4294967296, m[1])
@@ -391,6 +409,7 @@ type Picker = { id: string, name: string, numbers: { number }, names: { string }
 	-- The groups of the wardrobe: a line can be a group (`in_group`: the one it is in), and the page shows what is in `way`.
 	tree: boolean, outfits: boolean, groups: { [number]: string }, in_group: { string }, way: string, trail: { string },
 	hair: any, -- a list of hairstyles of another mod, see Addon.hairs
+	moves: { any }?, -- the animations: what each line is
 	unfit: { [number]: boolean } } -- found not to fit while the pictures were made
 type Pic = { file: string, col: number, row: number, cols: number, rows: number }
 -- Pictures being made: vi_body puts on one line after the other, racemenu.asi takes the picture.
@@ -1384,8 +1403,10 @@ local function search_in(p: Picker, text: string)
 			end
 			continue
 		end
-		local low = string.lower(name .. " " .. (p.kinds[p.kind[i]] or ""))
-		low ..= " " .. string.gsub(low, "[%-%.']", " ") -- "bae luxe" finds Bae-Luxe
+		local low = string.lower(name .. " " .. (p.kinds[p.kind[i]] or "") .. " " .. (if p.moves then p.moves[i].file or "" else ""))
+		if p.moves == nil then
+			low ..= " " .. string.gsub(low, "[%-%.']", " ") -- "bae luxe" finds Bae-Luxe
+		end
 		local _, mark = Fav.of(p, i)
 		local star = starred[mark] == true
 		local all = (p.only == 0 or p.kind[i] == p.only or (star and p.only > #p.kinds)) and not p.unfit[i]
@@ -2454,17 +2475,108 @@ function Outfit.set_move(n: number)
 	end
 end
 
-function Outfit.pick_move()
+-- Those to look at come from a text file of each mod (scripts/racemenu/animations): racemenu.asi reads them each time this
+-- list opens, and keeps how each one went (tried.tsv), so that the ones that do not play can be told from the others.
+Outfit.HOW = { plays = "Plays", shown = "Asked for: look at the face", missing = "Does not play: the game has no such file",
+	["not loaded"] = "Does not play: it did not load", ["no start"] = "Does not play: it did not start" }
+
+function Outfit.pick_move(again: boolean?)
 	local p = new_picker(MOVE_ROW, "Animation")
-	p.sel, p.on, p.start, p.put = ui.move, ui.move, ui.move, Outfit.set_move
+	p.sel, p.on, p.start, p.put, p.moves = ui.move, ui.move, ui.move, Outfit.set_move, table.clone(MOVES)
+	local known: { [string]: number } = {}
 	for i, m in ipairs(MOVES) do
-		p.numbers[i], p.names[i], p.marks[i] = i, m[1], ""
+		local group = Outfit.move_group(m)
+		if known[group] == nil then
+			table.insert(p.kinds, group)
+			known[group] = #p.kinds
+		end
+		p.numbers[i], p.names[i], p.marks[i], p.kind[i] = i, m[1], m.file or "", known[group]
 	end
-	search_in(p, "")
+	Outfit.plant(p)
+	p.tree = false -- that is only for clothes
+	-- It opens where the last one was chosen.
+	local to = if ui.move == 1 then "" else p.in_group[ui.move]
+	local way = ""
+	for _, part in ipairs(if to == "" then {} else string.split(to, ">")) do
+		way = if way == "" then part else way .. ">" .. part
+		if #way > #p.way then
+			table.insert(p.trail, p.way)
+			Outfit.enter(p, way)
+		end
+	end
+	if to ~= "" then
+		p.sel = ui.move
+	end
 	ui.want_list = ""
 	ui.pick = p
 	fresh_buttons()
+	if not again then
+		vise.events.emit("racemenu.anims.ask", { c = if Outfit.tests_id ~= "" then Outfit.tests_id else "0" })
+	end
 end
+
+vise.events.on("racemenu.anims", function(payload: any)
+	local text = whole("anims", payload)
+	if text == nil or not ui.open then
+		return
+	end
+	Outfit.tests_id = string.match(text, "^id\t(%x+)") or ""
+	local now = MOVES[ui.move].file
+	Outfit.tests = {}
+	-- No patterns: there are thousands of lines, and VISE counts every step of a pattern against a script (120000 at a time).
+	for _, line in ipairs(string.split(text, "\n")) do
+		local f = string.split(line, "\t")
+		if #f == 5 then
+			local slash = string.find(f[3], "/", 1, true)
+			local short = if f[1] == "clip" and slash then string.sub(f[3], slash + 1) else f[3]
+			table.insert(Outfit.tests, { if f[4] ~= "" then short .. " (" .. f[4] .. ")" else short, 0,
+				kind = f[1], group = if f[2] ~= "" then "Test>" .. f[2] else "Test", file = f[3] })
+			Outfit.tried[f[3]] = if f[5] ~= "-" then f[5] else nil
+		end
+	end
+	log(#Outfit.tests .. " animations to look at")
+	set_lead_moves(kv.lead or "")
+	if ui.move > #MOVES or MOVES[ui.move].file ~= now then
+		local at = 1
+		for i, m in ipairs(MOVES) do
+			at = if now and m.file == now then i else at
+		end
+		ui.move = at
+	end
+	local p = ui.pick
+	if p and p.moves then -- it is open: with the new lines, where the player is
+		local way, trail, sel, find_text = p.way, p.trail, p.sel, p.find
+		Outfit.pick_move(true)
+		local q = ui.pick :: Picker
+		if table.find(q.in_group, way) then
+			q.trail = trail
+			Outfit.enter(q, way)
+			if p.groups[sel] == nil and table.find(q.show, sel) then
+				q.sel = sel
+			elseif p.groups[sel] then
+				for _, i in ipairs(q.show) do
+					q.sel = if q.groups[i] == p.groups[sel] then i else q.sel
+				end
+			end
+		end
+		if find_text ~= "" then
+			search_in(q, find_text)
+		end
+	end
+end)
+
+vise.events.on("racemenu.tried", function(payload: any)
+	if type(payload) ~= "table" or type(payload.n) ~= "string" or Outfit.HOW[payload.h] == nil then
+		return
+	end
+	for _, m in ipairs(Outfit.tests) do
+		if m.file == payload.n then
+			log("animation " .. m.file .. ": " .. payload.h)
+			Outfit.tried[m.file] = payload.h
+			return
+		end
+	end
+end)
 
 -- Everything that the wardrobe does not have, on a button of its own: first what goes with the row or line, then the rest.
 function Outfit.options(r: Row?, p: Picker?)
@@ -2711,7 +2823,12 @@ end
 
 local function step_row(r: Row, dir: number, size: number)
 	if r.kind == "m" then
-		Outfit.set_move((ui.move - 1 + dir) % #MOVES + 1)
+		-- To the next one of the menu's own, or of the same group of those to look at.
+		local n = ui.move
+		repeat
+			n = (n - 1 + dir) % #MOVES + 1
+		until MOVES[n].group == MOVES[ui.move].group
+		Outfit.set_move(n)
 		return
 	elseif r.kind == "l" then
 		set_light(ui.light + dir)
@@ -3107,12 +3224,23 @@ local function pick_page(p: Picker, dt: number)
 			shut()
 			return
 		end
+	elseif hits.accept and n > 0 and group then
+		table.insert(p.trail, p.way)
+		Outfit.enter(p, group)
 	elseif hits.accept and n > 0 then
 		put(p.sel)
 		shut()
 	elseif hits.back then
-		if p.find ~= "" then
-			search_in(p, "")
+		if p.find ~= "" or (p.moves and p.only ~= 0) then
+			p.only = 0
+			if p.moves then
+				Outfit.enter(p, p.way)
+			else
+				search_in(p, "")
+			end
+		elseif #p.trail > 0 then
+			local from = p.way
+			Outfit.enter(p, table.remove(p.trail) :: string, from)
 		else
 			put(p.start)
 			shut()
@@ -3128,7 +3256,7 @@ local function pick_page(p: Picker, dt: number)
 		ask_pictures(p)
 	elseif p.tree then
 		-- Below: what the player rests on is shown, but not worn.
-	elseif p.rest > 0.3 and n > 0 and not p.quiet then
+	elseif p.rest > 0.3 and n > 0 and not p.quiet and group == nil then
 		put(p.sel) -- resting on a line shows it on the character
 	end
 	if p.tree then
@@ -4523,8 +4651,11 @@ local function draw_pick(p: Picker)
 			if p.groups[i] == nil and not more then
 				Fav.draw(x + w - 38, y + ROW_H / 2 - 10.5, star, hot or near, flip, hot)
 			end
+			local how = if p.moves and p.groups[i] == nil and p.moves[i].file then Outfit.tried[p.moves[i].file] else nil
 			if is_on then
 				Ward.diamond(x + 19, y + ROW_H / 2 - 6, hot)
+			elseif how then -- green: it plays, red: it does not
+				rect(x + 21, y + ROW_H / 2 - 4, 8, 8, if how == "plays" or how == "shown" then Outfit.GOOD else Outfit.BAD, 1, 4)
 			end
 		end
 	end
@@ -4539,7 +4670,23 @@ local function draw_pick(p: Picker)
 	else
 		text(PX + PW - 22, 938, count, 20, GREY, 1, 0, 2)
 	end
-	if grid and #p.show > 0 then
+	local move = if p.moves and #p.show > 0 and p.groups[p.sel] == nil then p.moves[p.sel] else nil
+	if move and move.file then -- its whole name in the files, on two lines, and how it went
+		local file = move.file
+		if Outfit.cut_of ~= file then
+			Outfit.cut_of, Outfit.cut = file, if wide(file, 16) <= PW - 130 then #file else 0
+			for at_end = 1, if Outfit.cut == 0 then #file else 0 do
+				if string.find("@/_", string.sub(file, at_end, at_end), 1, true) and wide(string.sub(file, 1, at_end), 16) <= PW - 130 then
+					Outfit.cut = at_end
+				end
+			end
+		end
+		local cut = Outfit.cut
+		text(PX + 22, 934, string.sub(file, 1, cut), 16, GREY, 1)
+		text(PX + 22, 953, fit(string.sub(file, cut + 1), 16, PW - 44), 16, GREY, 1)
+		local how = Outfit.tried[file]
+		text(PX + 22, 974, if how then Outfit.HOW[how] else "Not tried yet", 18, if how == nil then GREY elseif how == "plays" or how == "shown" then Outfit.GOOD else Outfit.BAD, 1)
+	elseif grid and #p.show > 0 then
 		text(PX + 6, 936, fit(p.names[p.sel], 22, PW - 60 - wide(count, 20), 1), 22, WHITE, 1, 1)
 	elseif Fav.pictured(p) and p.have == 0 and p.groups[p.sel] == nil then
 		text(PX + 22, 938, "No pictures of these yet.", 20, GOLD, 0.95)
@@ -4569,7 +4716,8 @@ local function draw_pick(p: Picker)
 		hints(list)
 		return
 	end
-	local list = { { "A", "Take it" }, { "B", if p.find ~= "" then "Show all" else "Leave it as it was" }, { "VIEW", "Search" } }
+	local list = { { "A", if p.moves and p.groups[p.sel] then "Select" else "Take it" },
+		{ "B", if p.find ~= "" then "Show all" elseif #p.trail > 0 then "Back" else "Leave it as it was" }, { "VIEW", "Search" } }
 	local more = p.numbers[p.sel] == Addon.MORE or p.groups[p.sel] ~= nil
 	if p.hair then
 		local own = p.hair.has[p.hair.keys[p.sel]]

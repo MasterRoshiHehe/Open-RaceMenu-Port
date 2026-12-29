@@ -37,17 +37,20 @@
 #define N_DICT_LOADED          0xFF64BF35D8009017ull /* (u32) -> b */
 #define N_DICT_FREE            0xAC5CC2B9B89CEBAFull /* (u32) */
 #define N_CLIP                 0xB818030E885E113Aull /* (entity, block of 0x90 bytes) */
+#define N_MOOD                 0x59791CA11BEAE9E6ull /* (ped, u32, 4): of the face */
+#define N_MOOD_OFF             0xCFD4D778F92C407Cull /* (ped) */
 #define N_IN_CLIP              0x593B6EB7211B62A3ull /* (entity, dictionary, clip, 1) -> b */
 
 typedef struct { uint64_t lo, hi; } ent_t;
 typedef struct { float x, y, z; } v3;
-enum { STILL, DANCE, WALK, CLIP };
+enum { STILL, DANCE, WALK, CLIP, FACE };
 enum { LOADING, STARTED, GOES, FAILED }; /* a clip */
 enum { FROZEN = 1, PUT_BACK, REALLY };
 
 static const vise_host_api_v1 *g_host;
 static void (*g_log)(const char *);
 void (*her_says)(const char *);
+void (*her_tried)(const char *, const char *);
 
 static struct {
     ent_t safe;                     /* who cannot be hurt now */
@@ -56,11 +59,11 @@ static struct {
     uint32_t scenario;
     uint32_t dict, clip, held;      /* held: the dictionary that was asked for */
     int step;                       /* of the clip */
-    char name[40];
+    char name[200];
     ent_t ped;                      /* who moves */
     ent_t copy;                     /* of the player, at a wardrobe; {0, 0} with `shop` until there is one */
     int shop;
-    char asked[96];                 /* the move that goes on with the next copy */
+    char asked[320];                /* the move that goes on with the next copy */
     float ratio, heading;
     v3 at, last;                    /* where she stood, and where she was a moment ago */
     ULONGLONG since, moved;
@@ -72,7 +75,7 @@ static struct {
 
 static void say(const char *fmt, ...)
 {
-    char b[200];
+    char b[400];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(b, sizeof b, fmt, ap);
@@ -165,6 +168,16 @@ static void let_go(void)
     h.held = 0;
 }
 
+static void tried(const char *how) { if (her_tried) her_tried(h.name, how); }
+
+static void mood_off(void)
+{
+    call_t k;
+    if (h.mode != FACE || !there(h.ped)) return;
+    begin(&k); e(&k, h.ped);
+    go(&k, N_MOOD_OFF);
+}
+
 static void start_dance(void)
 {
     call_t k;
@@ -184,6 +197,7 @@ static void start_clip(void)
     if (!hash_asks(N_DICT_THERE, h.dict)) {
         h.step = FAILED;
         say("%s: the game has no such clips (%08X)", h.name, h.dict);
+        tried("missing");
         if (her_says) her_says("The game has no such animation for this character.");
         return;
     }
@@ -232,6 +246,7 @@ static void clipping(ULONGLONG now)
         } else if (t > 6000) {
             h.step = FAILED;
             say("%s: its clips did not load", h.name);
+            tried("not loaded");
             if (her_says) her_says("This one did not load. Try it again.");
         }
     } else if (h.step == STARTED) {
@@ -239,9 +254,11 @@ static void clipping(ULONGLONG now)
             h.step = GOES;
             h.since = now;
             say("%s goes (clip %08X of %08X)", h.name, h.clip, h.dict);
+            tried("plays");
         } else if (t > 1500) {
             h.step = FAILED;
             say("%s: the clip did not start", h.name);
+            tried("no start");
             if (her_says) her_says("This one does not start here. Try another, or a place with more room.");
         }
     } else if (h.step == GOES && is_copy(h.ped)) {
@@ -256,6 +273,7 @@ static void stop_move(int freeze)
 {
     if (h.mode == STILL) return;
     if (h.mode != WALK) say("%s ends", h.name);
+    mood_off();
     h.mode = STILL;
     if (!there(h.ped)) { let_go(); return; }
     clear_tasks(h.ped);
@@ -268,13 +286,14 @@ static void stop_move(int freeze)
 void her_move(const char *what)
 {
     ent_t p;
-    unsigned int scenario = 0, dict = 0, clip = 0;
+    unsigned int scenario = 0, dict = 0, clip = 0, mood = 0;
     int moves = sscanf(what, "0x%x %x %x", &scenario, &dict, &clip); /* 0 for a scenario that is none: only the clip */
     const char *name = strrchr(what, '\t');
     float ratio = !strcmp(what, "walk") ? 1 : !strcmp(what, "run") ? 2 : !strcmp(what, "sprint") ? 3 : 0;
     if (!g_host) return;
+    if (sscanf(what, "face %x", &mood) != 1) mood = 0;
     if (moves < 3 || !clip) dict = clip = 0;
-    if (!scenario && !clip && ratio == 0) { h.asked[0] = 0; stop_move(1); return; }
+    if (!scenario && !clip && !mood && ratio == 0) { h.asked[0] = 0; stop_move(1); return; }
     if (what != h.asked) snprintf(h.asked, sizeof h.asked, "%s", what);
     p = h.shop ? h.copy : player();
     if (!there(p)) {                /* a copy may still come */
@@ -286,6 +305,7 @@ void her_move(const char *what)
         h.at = where(p);
         h.heading = heading(p);
     } else {
+        mood_off();
         clear_tasks(p);
         if (apart(where(p), h.at) > 0.25f) put(p, h.at);
         turn(p, h.heading);
@@ -296,6 +316,15 @@ void her_move(const char *what)
     h.dict = dict;
     h.clip = clip;
     snprintf(h.name, sizeof h.name, "%s", name ? name + 1 : what);
+    if (mood) {
+        call_t k;
+        h.mode = FACE;
+        on_off(N_FREEZE, p, 1);
+        begin(&k); e(&k, p); u(&k, mood); u(&k, 4);
+        if (go(&k, N_MOOD)) { say("%s shown (mood %08X)", h.name, mood); tried("shown"); }
+        else { say("%s: the mood was not taken", h.name); tried("no start"); }
+        return;
+    }
     if (scenario || clip) {
         on_off(N_FREEZE, p, is_copy(p));
         clear_tasks(p);
@@ -416,6 +445,7 @@ void her_tick(int open)
             h.told = 2;
             h.since = now;
             say("%s goes (scenario %08X, try %d)", h.name, h.scenario, h.tries);
+            tried("plays");
         } else if (h.tries < 2) {   /* the first time only loads it, at times */
             clear_tasks(p);
             start_dance();
@@ -425,9 +455,12 @@ void her_tick(int open)
         } else {
             h.told = 1;
             say("%s: the scenario did not start", h.name);
+            tried("no start");
             if (her_says) her_says("This one does not start here. Try another, or a place with more room.");
         }
     }
 }
+
+int her_has_dict(unsigned int hash) { return !g_host || hash_asks(N_DICT_THERE, hash); }
 
 void her_bind(const vise_host_api_v1 *host, void (*log)(const char *)) { g_host = host; g_log = log; }
