@@ -2,6 +2,15 @@
 
 One commit for each version, newest first. All of it is vibecoded with Claude. Numbers that are missing changed only the body plugin.
 
+- **0.22.5**: A menu of another mod can leave the sticks to the camera. Not confirmed in play yet.
+- **0.22.4**: One header for both menus. Animations open in the wardrobe too.
+- **0.22.0**: Other mods can have a menu of their own in this layout.
+- **0.21.1**: Walking animations keep playing in the preview.
+- **0.21.0**: Animations in groups, and lists of your own.
+- **0.20.3**: Hairstyles in groups, each once, in her own colour.
+- **0.20.1**: Other mods' pages go inside the menu's own tabs.
+- **0.20.0**: Pages below pages, and hair lists for other mods.
+- **0.19.0**: Other mods can add their own pages and rows.
 - **0.18.0**: Long preset lists no longer stall the menu, a first try at owning a piece.
 - **0.17.1**: The camera stops at walls.
 - **0.17.0**: And back again, the camera stays put between pages.

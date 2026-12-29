@@ -10,7 +10,7 @@ presets, and an outfit menu in place of the wardrobe. For Lucia and Jason.
 > to their owners, who reserve all rights to them. No game files are included. Offline story mode only.
 
 **Contains nudity.** **For now it needs [Immersive Bodies](https://github.com/MasterRoshiHehe/Immersive-Bodies)**, which does the work behind
-the sliders. The plan is a menu that runs on its own and that other mods can add their pages to.
+the sliders. A menu that runs on its own is built, but not tried in the game yet, so it is not in the download.
 
 ## What it does
 
@@ -20,7 +20,8 @@ the sliders. The plan is a menu that runs on its own and that other mods can add
 - **Lists** with pictures taken in your own game, search and favourites.
 - **Outfit menu**: opens in place of the wardrobe with the same categories. Layer pieces, name and sort outfits, and set the shape of her chest
   for each top.
-- **Preview**: animations, a light, a camera you can turn. The character can't be hurt while the menu is open.
+- **For mods**: pages and rows of their own, with a few lines of script. See [docs/API.md](docs/API.md).
+- **Preview**: animations, also from your own lists (`scripts\racemenu\animations`), a light, a camera you can turn. The character can't be hurt while the menu is open.
 - Controller, keyboard and mouse all work at any time.
 
 ## You need
@@ -29,7 +30,7 @@ the sliders. The plan is a menu that runs on its own and that other mods can add
 |---|---|
 | Leonida, Xbox Series version, running on PC through a runtime | **1.0.2.1** |
 | [VISE](https://github.com/letilav0/VISE), with `enable_overlay=true` in `vise.ini` | **1.0.0** or **1.2.0** |
-| [Immersive Bodies](https://github.com/MasterRoshiHehe/Immersive-Bodies) | **1.5.3-r63** |
+| [Immersive Bodies](https://github.com/MasterRoshiHehe/Immersive-Bodies) | **1.5.3-r77** |
 
 ## Install
 
@@ -40,7 +41,8 @@ the sliders. The plan is a menu that runs on its own and that other mods can add
 
 When you update, keep `scripts\racemenu\previews` (your pictures) and `scripts\.data` (your favourites).
 
-To remove it, delete `plugins\racemenu.asi`, `scripts\racemenu.luau`, `scripts\outfit_menu.luau` and `scripts\racemenu`.
+To remove it, delete `plugins\racemenu.asi`, `scripts\racemenu.luau`, `scripts\lib\racemenu.luau`, `scripts\outfit_menu.luau` and
+`scripts\racemenu`.
 
 ## Open it
 
