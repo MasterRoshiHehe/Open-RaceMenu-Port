@@ -7,6 +7,8 @@
  *   scenario  name                what for        a scenario of the game
  *   face      name                what for        a mood of the face
  *
+ * A clip whose text ends with its length, "takes a top off [28.467 s]", gets a timer in the menu while it plays.
+ *
  * How each one went is kept beside them in tried.tsv: the name and "plays", "shown", "missing", "not loaded" or "no start";
  * the last line of a name counts.
  */

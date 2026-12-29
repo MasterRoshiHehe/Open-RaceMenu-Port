@@ -2,7 +2,7 @@
 
 Your mod can put pages and rows into RaceMenu: sliders, switches, lists, buttons, bars and text. RaceMenu draws them, reads controller,
 keyboard and mouse, and does search, favourites, undo and "undo everything" for them. Your mod is told what the player changed. It works the
-same with the standalone menu and with a body mod behind it. API version **1**. For now the download holds the menu with a body mod (Immersive Bodies) only. RaceMenu 0.19.0 or newer; pages below pages and
+same with the standalone menu and with a body mod behind it. API version **1**, RaceMenu 0.19.0 or newer; pages below pages and
 hair lists need 0.20.0, a menu of your own 0.22.0.
 
 - [A page in ten lines](#a-page-in-ten-lines)
@@ -207,7 +207,7 @@ void racemenu_send(const unsigned char *line, size_t length);      /* a command 
 size_t racemenu_read(unsigned what, unsigned *seen, unsigned char *out, size_t room); /* 0 the page, 1 a list, 2 where the bones are */
 ```
 
-The first engine with version 1 is taken. `crates/vi-body/src/wardrobe_studio/race_menu.rs` of Immersive Bodies is the example to follow; its `write_state`
+The first engine with version 1 is taken. `core/crates/vi-body/src/wardrobe_studio/race_menu.rs` is the example to follow; its `write_state`
 writes the lines that `scripts/racemenu.luau` reads. `racemenu_core.asi` stands aside only for `vi_body.asi`.
 
 ## Animations to look at

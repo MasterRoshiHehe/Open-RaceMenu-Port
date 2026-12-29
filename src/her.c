@@ -39,6 +39,7 @@
 #define N_CLIP                 0xB818030E885E113Aull /* (entity, block of 0x90 bytes) */
 #define N_MOOD                 0x59791CA11BEAE9E6ull /* (ped, u32, 4): of the face */
 #define N_MOOD_OFF             0xCFD4D778F92C407Cull /* (ped) */
+#define N_CLIP_AT              0x61D7758C9D8ADFC7ull /* (entity, dictionary, clip) -> f32, 0 to 1: where in the clip */
 #define N_IN_CLIP              0x593B6EB7211B62A3ull /* (entity, dictionary, clip, 1) -> b */
 
 typedef struct { uint64_t lo, hi; } ent_t;
@@ -51,6 +52,7 @@ static const vise_host_api_v1 *g_host;
 static void (*g_log)(const char *);
 void (*her_says)(const char *);
 void (*her_tried)(const char *, const char *);
+void (*her_at)(const char *, float);
 
 static struct {
     ent_t safe;                     /* who cannot be hurt now */
@@ -234,6 +236,17 @@ static int in_clip(void)
     call_t k;
     begin(&k); e(&k, h.ped); u(&k, h.dict); u(&k, h.clip); u(&k, 1);
     return go(&k, N_IN_CLIP) && k.c.return_count && k.c.returns[0] & 0xFF;
+}
+
+/* Where in the clip she is, for the menu's timer: the game's own position, each picture. -1: the game did not say. */
+static void tell_at(void)
+{
+    call_t k;
+    float at = -1;
+    if (!her_at || h.mode != CLIP || (h.step != STARTED && h.step != GOES) || !strchr(h.name, '/') || !in_clip()) return;
+    begin(&k); e(&k, h.ped); u(&k, h.dict); u(&k, h.clip);
+    if (go(&k, N_CLIP_AT) && k.c.return_count) memcpy(&at, k.c.returns, 4);
+    her_at(h.name, at);
 }
 
 /* The clip once more, from where she stood. Putting her back ends a clip in the game, so it always starts again after it. */
@@ -453,7 +466,7 @@ void her_tick(int open)
     }
     if (h.mode != STILL && !same(p, h.ped)) { h.mode = STILL; let_go(); return; }
     if (h.mode == WALK) walking(now);
-    if (h.mode == CLIP) clipping(now);
+    if (h.mode == CLIP) { clipping(now); tell_at(); }
     if (h.mode == DANCE && h.told == 2 && is_copy(p) && now - h.since > 1000) { /* as with clips */
         call_t k;
         h.since = now;

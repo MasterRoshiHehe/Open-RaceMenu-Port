@@ -12,5 +12,6 @@ void her_move(const char *what);     /* "still", "walk", "run", "sprint", or a s
                                         "0xA9227024 1234abcd 44e21c90\tName"; 0x0: only the clip;
                                         or a mood of the face: "face 1234abcd\tName" */
 extern void (*her_says)(const char *text); /* for the player */
+extern void (*her_at)(const char *move, float at);   /* a clip of the lists: where in it she is, 0 to 1 */
 extern void (*her_tried)(const char *name, const char *how); /* how a move went: "plays", "shown", "missing", "not loaded", "no start" */
 #endif

@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.22.5: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
+-- RaceMenu for Leonida 0.22.6: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
 -- pages and rows of their own: docs/API.md.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
@@ -152,6 +152,8 @@ local ROW_H, HEAD_H = 41, 52
 -- The outfit menu is these pages too: vi_body says which menu is up. It lies over the game's own wardrobe page.
 local Outfit = {
 	tests = {} :: { any }, tests_id = "", -- animations to look at: see Outfit.pick_move
+	clip_long = {} :: { [string]: number }, -- seconds, of those that have a timer
+	clip = nil :: any, -- the one that plays now
 	tried = {} :: { [string]: string }, -- how each of them went
 	GOOD = { 0.45, 0.85, 0.50 }, BAD = { 0.95, 0.42, 0.38 }, -- the colours for it
 	cut_of = "", cut = 0, -- where the name of one is broken into two lines
@@ -2607,6 +2609,13 @@ vise.events.on("racemenu.anims", function(payload: any)
 		if #f == 5 then
 			local slash = string.find(f[3], "/", 1, true)
 			local short = if f[1] == "clip" and slash then string.sub(f[3], slash + 1) else f[3]
+			if string.sub(f[4], -3) == " s]" then -- "takes a top off [28.467 s]": how long it is, for the timer
+				local from = string.find(f[4], " [", 1, true)
+				if from then
+					Outfit.clip_long[f[3]] = tonumber(string.sub(f[4], from + 2, -4))
+					f[4] = string.sub(f[4], 1, from - 1)
+				end
+			end
 			table.insert(Outfit.tests, { if f[4] ~= "" then short .. " (" .. f[4] .. ")" else short, 0,
 				kind = f[1], group = if f[2] ~= "" then "Test>" .. f[2] else "Test", file = f[3] })
 			Outfit.tried[f[3]] = if f[5] ~= "-" then f[5] else nil
@@ -2641,6 +2650,27 @@ vise.events.on("racemenu.anims", function(payload: any)
 			search_in(q, find_text)
 		end
 	end
+end)
+
+-- Where in its clip she is, each picture, as the game has it (0 to 1).
+vise.events.on("racemenu.clip", function(payload: any)
+	local long = if type(payload) == "table" then Outfit.clip_long[payload.n] else nil
+	if long == nil or type(payload.p) ~= "number" then
+		return
+	end
+	local now, was = vise.time.clock(), Outfit.clip
+	local c = { n = payload.n, p = payload.p, long = long, at = now, from = 0, told = false }
+	if was and was.n == c.n and now - was.at < 0.5 then
+		c.from, c.told = was.from, was.told
+		if c.p < was.p - 0.5 then -- round once more: is the clock on the wall of the same mind?
+			if c.from > 0 and not c.told then
+				c.told = true
+				log(string.format("timer of %s: once round in %.2f s, %.2f s in the list", c.n, now - c.from, long))
+			end
+			c.from = now
+		end
+	end
+	Outfit.clip = c
 end)
 
 vise.events.on("racemenu.tried", function(payload: any)
@@ -4988,6 +5018,23 @@ local function draw_pointer()
 	end
 end
 
+-- The timer of a clip, under the character.
+function Outfit.timer()
+	local c = Outfit.clip
+	if c == nil or vise.time.clock() - c.at > 0.3 then
+		return
+	end
+	local x, y = (PX + PW + ui.w / U) / 2, 942
+	rect(x - 170, y, 340, 66, Ward.navy, 0.94)
+	if c.p < 0 then
+		text(x, y + 20, "The game gives no time for this one.", 18, WHITE, 1, 0, 1)
+		return
+	end
+	text(x + 6, y + 8, string.format("%.2f", c.p * c.long), 42, WHITE, 1, 1, 2)
+	text(x + 16, y + 22, string.format("/ %.2f s", c.long), 26, GREY, 1)
+	rect(x - 170, y + 62, 340 * clamp(c.p, 0, 1), 4, GOLD, 1)
+end
+
 local function draw_menu()
 	zones = {}
 	clip_top, clip_end = 0, 1080
@@ -5016,6 +5063,7 @@ local function draw_menu()
 	if not Outfit.on and Addon.solo == nil then
 		draw_names()
 	end
+	Outfit.timer()
 	if ui.keys and not ui.keys.inline then
 		draw_keys(ui.keys)
 	elseif ui.dialog then

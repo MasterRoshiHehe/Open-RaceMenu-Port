@@ -757,6 +757,13 @@ static void tell_tried(const char *move, const char *how) /* names of the game's
     vise_str_view_t name = { "racemenu.tried", 14 }, p = { json, (size_t)n };
     if (n > 0 && (size_t)n < sizeof json && !strpbrk(move, "\\\"")) g_host->emit_event(g_host->ctx, name, p, VISE_EVENT_EMIT_DEFERRED);
 }
+static void tell_at(const char *move, float at)
+{
+    char json[260];
+    int n = snprintf(json, sizeof json, "{\"n\":\"%s\",\"p\":%.5f}", move, at == at ? at : -1);
+    vise_str_view_t name = { "racemenu.clip", 13 }, p = { json, (size_t)n };
+    if (n > 0 && (size_t)n < sizeof json && !strpbrk(move, "\\\"")) g_host->emit_event(g_host->ctx, name, p, VISE_EVENT_EMIT_NONE);
+}
 static void VISE_CALL on_pointer(void *user, vise_str_view_t name, vise_str_view_t payload)
 {
     char line[8];
@@ -843,6 +850,7 @@ __declspec(dllexport) vise_status_t VISE_CALL vise_plugin_init(const vise_host_a
     else logf_(VISE_LOG_WARN, "racemenu: this VISE has no natives: no protection and no moves");
     her_says = tell_player;
     her_tried = tell_tried;
+    her_at = tell_at;
     anims_bind(her_log);
     pics_bind(her_log, input_window);
     vise_str_view_t ev_pics = { "racemenu.pics.cmd", 17 };
