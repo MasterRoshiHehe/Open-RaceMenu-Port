@@ -15,11 +15,11 @@ the sliders. A menu that runs on its own is built, but not tried in the game yet
 ## What it does
 
 - **Face**: 38 sliders for head, ears, neck, jaw, chin, cheeks, nose, mouth, teeth and eyes.
-- **Body**: every slider of Immersive Bodies, presets, workout bodies, physics.
+- **Body**: every slider of Immersive Bodies, presets, workout bodies, physics, with a page for each part of her body.
 - **Looks**: hair, makeup, piercings, tattoos, skin details and body hair that the game has. Faces and hair of more than 900 adults in the game.
 - **Lists** with pictures taken in your own game, search and favourites.
 - **Outfit menu**: opens in place of the wardrobe with the same categories. Layer pieces, name and sort outfits, and set the shape of her chest
-  for each top.
+  for each top. Sort clothes by the game's groups or by model, and see which outfits are in the trunk.
 - **For mods**: pages and rows of their own, with a few lines of script. See [docs/API.md](docs/API.md).
 - **Preview**: animations, also from your own lists (`scripts\racemenu\animations`) and with a timer if the list says how long they are, a light, a camera you can turn. The character can't be hurt while the menu is open.
 - Controller, keyboard and mouse all work at any time.
@@ -30,7 +30,7 @@ the sliders. A menu that runs on its own is built, but not tried in the game yet
 |---|---|
 | Leonida, Xbox Series version, running on PC through a runtime | **1.0.2.1** |
 | [VISE](https://github.com/letilav0/VISE), with `enable_overlay=true` in `vise.ini` | played on **1.0.0**, **1.2.0** and **1.2.1** |
-| [Immersive Bodies](https://github.com/MasterRoshiHehe/Immersive-Bodies) | **1.5.3-r77** or newer, newest is **r84** |
+| [Immersive Bodies](https://github.com/MasterRoshiHehe/Immersive-Bodies) | **1.5.3-r90** |
 
 ## Install
 
@@ -98,7 +98,7 @@ The version is the one it is played with. Others may work too. Close the game be
 
 ## Works together with
 
-- **[Immersive Bodies](https://github.com/MasterRoshiHehe/Immersive-Bodies)**: The sliders, presets and outfits of the menu are the ones of Immersive Bodies. Open RaceMenu Port needs it for now.
+- **[Immersive Bodies](https://github.com/MasterRoshiHehe/Immersive-Bodies)**: The sliders, presets and outfits of the menu are the ones of Immersive Bodies. Open RaceMenu Port needs it for now. Update both together: 0.23.0 and build 90 only work with each other.
 - **[Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training)**: A page in the menu with a bar for each muscle. Optional.
 - **[Immersive Hair Growth](https://github.com/MasterRoshiHehe/Immersive-Hair-Growth)**: A Hair page in the menu with the timers and your own lists of styles. Optional.
 - **[Immersive OStim](https://github.com/MasterRoshiHehe/Immersive-OStimLeonida)**: OStim's menu opens in RaceMenu's layout. Without it OStim shows its own window.
@@ -114,7 +114,7 @@ The version is the one it is played with. Others may work too. Close the game be
 - [Immersive Hair Growth](https://github.com/MasterRoshiHehe/Immersive-Hair-Growth): hair that grows with time
 - [Immersive Gym Training](https://github.com/MasterRoshiHehe/Immersive-Gym-Training): each exercise trains its own muscles
 - [Immersive Needs](https://github.com/MasterRoshiHehe/Immersive-Needs): hunger and thirst
-- [Immersive Showers](https://github.com/MasterRoshiHehe/Immersive-Showers): a free camera in the shower, and a towel afterwards
+- [Immersive Showers](https://github.com/MasterRoshiHehe/Immersive-Showers): a free camera in the shower, her own spoken lines, and a towel afterwards
 - [Immersive Shop Hours](https://github.com/MasterRoshiHehe/Immersive-Shop-Hours): shops close at night
 - [Immersive Mod Wheel](https://github.com/MasterRoshiHehe/Immersive-Mod-Wheel): a MODS tab in the game's own wheel
 - [Immersive Skate](https://github.com/MasterRoshiHehe/Immersive-Skate): Skate 3 skateboarding, with the board as a weapon too

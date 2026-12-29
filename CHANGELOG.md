@@ -2,6 +2,7 @@
 
 One commit for each version, newest first. All of it is vibecoded with Claude. Numbers that are missing changed only the body plugin.
 
+- **0.23.0**: Body, Skin and Workout have a page for each part. Clothes can be sorted by model. Goes only with Immersive Bodies build 90.
 - **0.22.6**: The preview shows a timer for animations whose length is in the list.
 - **0.22.5**: A menu of another mod can leave the sticks to the camera. Not confirmed in play yet.
 - **0.22.4**: One header for both menus. Animations open in the wardrobe too.
