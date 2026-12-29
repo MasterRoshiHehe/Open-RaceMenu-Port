@@ -1,7 +1,7 @@
-/* racemenu.asi: the wire between racemenu.luau and vi_body.asi (VISE native plugin, C).
+/* racemenu.asi: the wire between racemenu.luau and its engine (VISE native plugin, C).
  *
  * The menu is drawn by a Luau script, which cannot call another plugin. The
- * body, face and hair are changed by vi_body.asi, which is loaded through
+ * body, face and hair are changed by racemenu_core.asi, or by vi_body.asi (the body mod) in its place, which is loaded through
  * ViceHook and cannot send VISE events. This plugin carries lines of text
  * between the two:
  *
@@ -52,7 +52,7 @@ static const vise_host_api_v1 *g_host;
 static vise_handle_t g_tick, g_sub, g_sub_move, g_sub_pics, g_sub_pointer;
 static fn_send g_send;
 static fn_read g_read;
-static int g_wrong;          /* vi_body is there, but its interface is another one */
+static int g_wrong;          /* an engine is there, but its interface is another one */
 static double g_wait;
 static unsigned int g_seen[3];
 static unsigned char *g_buf;
@@ -73,7 +73,7 @@ static void logf_(vise_log_level_t lvl, const char *fmt, ...)
 }
 
 /* The loader may give the file another name, so it is known by its exports. */
-static void find_vi_body(void)
+static void find_engine(void)
 {
     HMODULE mods[1024];
     DWORD need = 0, i;
@@ -81,17 +81,23 @@ static void find_vi_body(void)
     if (need > sizeof mods) need = sizeof mods;
     for (i = 0; i < need / sizeof mods[0]; i++) {
         fn_version version = (fn_version)(void *)GetProcAddress(mods[i], "racemenu_version");
-        if (!version) continue;
+        char path[MAX_PATH];
+        const char *file = path;
+        if (!version || version() == 0) continue; /* 0: it stands aside for another one, or has not started yet */
+        path[0] = 0;
+        GetModuleFileNameA(mods[i], path, sizeof path - 1);
+        path[sizeof path - 1] = 0;
+        if (strrchr(path, '\\')) file = strrchr(path, '\\') + 1;
         if (version() != WIRE_VERSION) {
-            if (!g_wrong) logf_(VISE_LOG_ERROR, "racemenu: vi_body.asi speaks version %u, this is %u", version(), WIRE_VERSION);
+            if (!g_wrong) logf_(VISE_LOG_ERROR, "racemenu: %s speaks version %u, this is %u", file, version(), WIRE_VERSION);
             g_wrong = 1;
-            return;
+            continue;
         }
         g_send = (fn_send)(void *)GetProcAddress(mods[i], "racemenu_send");
         g_read = (fn_read)(void *)GetProcAddress(mods[i], "racemenu_read");
         if (!g_send || !g_read) { g_send = NULL; g_read = NULL; return; }
         g_wrong = 0;
-        logf_(VISE_LOG_INFO, "racemenu: found vi_body.asi");
+        logf_(VISE_LOG_INFO, "racemenu: found %s", file);
         return;
     }
 }
@@ -218,7 +224,7 @@ static HWND input_window(void)
 }
 
 /* Looks where the mouse is. Windows does not call a low level mouse hook of a process that also reads the raw mouse
- * (Vodka does) while its own window is in front, so the place is asked for instead. The game keeps the arrow hidden and
+ * (some runtimes do) while its own window is in front, so the place is asked for instead. The game keeps the arrow hidden and
  * inside the window; where it also puts it back to the middle all the time, only the way from there counts. */
 static void look_at_mouse(void)
 {
@@ -679,14 +685,14 @@ static void VISE_CALL on_cmd(void *user, vise_str_view_t name, vise_str_view_t p
         return;
     }
     InterlockedExchange64(&g_word, (LONG64)GetTickCount64());
-    if (!g_send && !g_wrong) find_vi_body();
+    if (!g_send) find_engine();
     if (g_send) {
         /* A script that starts again has seen nothing yet. */
         if (n == 5 && memcmp(line, "hello", 5) == 0) g_seen[0] = g_seen[1] = g_seen[2] = 0;
         else g_send((const unsigned char *)line, (size_t)n);
     } else {
-        const char *t = g_wrong ? "open\t0\nnotice\t1 The body mod (vi_body.asi) is another version than this menu.\n"
-                                : "open\t0\nnotice\t1 The body mod (vi_body.asi) is not running.\n";
+        const char *t = g_wrong ? "open\t0\nnotice\t1 This menu and its engine (racemenu_core.asi or vi_body.asi) are not the same version.\n"
+                                : "open\t0\nnotice\t1 The menu's engine is not running. It is racemenu_core.asi in plugins, or vi_body.asi with the body mod.\n";
         char json[400];
         vise_str_view_t ev = { "racemenu.state", 14 };
         vise_str_view_t out = { json, rm_payload(json, 0, 1, 1, (const unsigned char *)t, strlen(t)) };
@@ -744,7 +750,7 @@ static void VISE_CALL on_tick(void *user, double dt)
         g_wait += dt;
         if (g_wait < 3.0) return;
         g_wait = 0;
-        find_vi_body();
+        find_engine();
         return;
     }
     carry(0);
@@ -769,7 +775,7 @@ __declspec(dllexport) vise_status_t VISE_CALL vise_plugin_init(const vise_host_a
     info->abi_minor = 3;
     info->name.data = "racemenu"; info->name.len = 8;
     info->version.data = RM_VERSION; info->version.len = sizeof RM_VERSION - 1;
-    info->author.data = "GTA Modding project"; info->author.len = 19;
+    info->author.data = "Open RaceMenu Port"; info->author.len = 18;
     g_room = 65536;
     g_buf = (unsigned char *)malloc(g_room);
     if (!g_buf) return VISE_ERR_NOT_SUPPORTED;

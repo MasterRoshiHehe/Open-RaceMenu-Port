@@ -292,7 +292,7 @@ static void sticks(pad_t *p, int lx, int ly, int rx, int ry)
     p->rx = stick(rx, 8689); p->ry = stick(ry, 8689);
 }
 
-/* As VISE's scripts do: the SDL that Vodka has loaded, a PlayStation controller before the others. */
+/* As VISE's scripts do: the SDL that the runtime has loaded, a PlayStation controller before the others. */
 static int read_sdl(pad_t *out)
 {
     static HMODULE sdl;

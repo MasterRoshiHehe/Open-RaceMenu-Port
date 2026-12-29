@@ -1,10 +1,11 @@
 --!strict
--- RaceMenu for Leonida 0.9.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason, and an outfit
--- menu in place of the game's wardrobe (outfit_menu.luau opens it there).
+-- RaceMenu for Leonida 0.19.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
+-- pages and rows of their own: docs/API.md.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
--- work in it at any time, whatever the game itself is played with. The sliders are vi_body.asi's (the CBBE body mod);
--- racemenu.asi in plugins carries the commands to it. This script draws the menu and moves the camera.
+-- work in it at any time, whatever the game itself is played with. What the sliders do is done by the engine:
+-- racemenu_core.asi, or in its place the body mod, vi_body.asi, which brings its clothes, physics and outfit menu along.
+-- racemenu.asi carries the commands to it. This script draws the menu and moves the camera.
 --
 -- Change a setting and save the file: VISE reloads the script at once.
 
@@ -68,8 +69,27 @@ local function log(text: string)
 	vise.log("racemenu: " .. text)
 end
 
+-- The pages and rows of other mods. What it does is further down, under "Other mods".
+local Addon = {
+	API = 1,
+	pages = {} :: { [string]: any }, -- by "mod/page"
+	rows = {} :: { [string]: any }, -- by the id they have in the menu: "@mod/row"
+	tabs = {} :: { any }, -- the pages that are tabs of the menu now, behind the engine's
+	at = nil :: any, -- the page that is up, nil: one of the engine's
+	news = false, -- something is new: `build` in the next tick
+	core = { rows = {} :: { any }, tabs = {} :: { string }, undo = "", redo = "" }, -- what the engine said last
+	undo = {} :: { any }, redo = {} :: { any }, -- every change in its order; of the engine's only that there was one
+	ask = nil :: any, -- another mod wants the menu open, or shut
+	saved = true, -- how the menu was closed
+	lead = "", -- whom it was open for
+	take = nil :: any,
+}
+
+-- To the engine, or to the mod that a row belongs to.
 local function send(line: string)
-	vise.events.emit("racemenu.cmd", { c = line })
+	if Addon.take(line) then
+		vise.events.emit("racemenu.cmd", { c = line })
+	end
 end
 
 local function pics_send(line: string)
@@ -102,7 +122,8 @@ type Row = {
 	heading: string,
 	name: string,
 	value: string,
-	kind: string, -- n number, o list, s step only, t switch, a button, f an outfit, p the page of the saved outfits
+	-- n number, o list, s step only, t switch, a button, f an outfit, p the page of the saved outfits, b a bar and i a text to read
+	kind: string,
 	flags: string,
 	at: number,
 	min: number,
@@ -111,6 +132,7 @@ type Row = {
 	was: number,
 	ends: string?, -- what the ends of a slider are, "least|most"
 	top: boolean?, -- a favourite, listed above the headings
+	addon: any, -- what another mod said about it, nil: it is the engine's
 }
 type Item = { y: number, h: number, heading: string?, row: Row? }
 
@@ -207,7 +229,7 @@ local OWN_ROWS = { -- in the order they are put in, each above the last
 	{ id = LIGHT_ROW, name = "Light", kind = "l", words = "body preview light lamp dark night bright camera" },
 }
 
--- The menu's own rows, which vi_body does not know: under the clothes in Body, and where a search asks for them.
+-- The menu's own rows, which vi_body does not know: under the clothes in Body or on top of it, and where a search asks for them.
 local function add_own_row(own: any, to: { Row }, now: { [string]: string })
 	local at, tab = 0, 0
 	if now.mode == "outfit" and own.id ~= MOVE_ROW then
@@ -220,14 +242,20 @@ local function add_own_row(own: any, to: { Row }, now: { [string]: string })
 			end
 		end
 	else
+		local alone = now.engine == "alone" -- no clothes there: they open the page
 		for i, r in ipairs(to) do
-			if r.heading == "Clothes" then
+			if r.heading == "Clothes" and r.addon == nil then
 				at, tab = i, r.tab
+			elseif alone and r.addon == nil and Addon.core.tabs[r.tab + 1] == "Body" then
+				tab = r.tab
+				alone = false
+				at = -1
 			end
 		end
 		if at == 0 then
 			return
 		end
+		at = math.max(at, 0)
 	end
 	table.insert(to, at + 1, { id = own.id, tab = tab, heading = "Preview", name = own.name, value = "", kind = own.kind, flags = "",
 		at = 0, min = 0, max = 0, base = 0, was = 0 })
@@ -269,7 +297,7 @@ end
 
 -- The page's favourites above everything else.
 function Fav.first(all: { Row }, now: { [string]: string }): { Row }
-	local place = (now.mode or "") .. "/" .. (now.tab or "") .. "/" .. (now.page or "") .. "/" .. (now.find or "")
+	local place = (now.mode or "") .. "/" .. (if Addon.at then Addon.at.key else now.tab or "") .. "/" .. (now.page or "") .. "/" .. (now.find or "")
 	if place ~= Fav.place then
 		Fav.place, Fav.top = place, {}
 		for _, name in ipairs(Fav.list("rows")) do
@@ -284,7 +312,7 @@ function Fav.first(all: { Row }, now: { [string]: string }): { Row }
 	return table.move(rest, 1, #rest, #top + 1, top)
 end
 
-local function read_state(text: string)
+function Addon.read_state(text: string)
 	local new_kv: { [string]: string } = {}
 	local new_rows: { Row } = {}
 	for line in string.gmatch(text, "[^\n]+") do
@@ -307,13 +335,25 @@ local function read_state(text: string)
 			new_kv[f[1]] = f[2]
 		end
 	end
-	for _, own in ipairs(OWN_ROWS) do
-		add_own_row(own, new_rows, new_kv)
-	end
 	Outfit.on = new_kv.mode == "outfit"
 	ROW_H = if Outfit.on then 50 else 41
-	kv, rows = new_kv, Fav.first(new_rows, new_kv)
-	tabs = if kv.tabs then string.split(kv.tabs, "|") else tabs
+	kv = new_kv
+	local core = Addon.core
+	core.rows, core.undo, core.redo = new_rows, kv.undo or "", kv.redo or ""
+	core.tabs = if kv.tabs then string.split(kv.tabs, "|") else core.tabs
+	Addon.build()
+end
+
+-- The page from what the engine and the other mods have said.
+function Addon.build()
+	Addon.news = false
+	local all = Addon.merge()
+	for _, own in ipairs(OWN_ROWS) do
+		if Addon.at == nil or (kv.find or "") ~= "" then
+			add_own_row(own, all, kv)
+		end
+	end
+	rows = Fav.first(all, kv)
 	items = {}
 	local y, last = 0, ""
 	-- The wardrobe's own pages have no headings.
@@ -872,6 +912,10 @@ local function shot_for(r: Row?): (string, boolean)
 	local tab = tabs[(if r then r.tab else ui.tab) + 1] or ""
 	local name = if r then string.lower(r.name) else ""
 	local heading = if r then r.heading else ""
+	local by = if r then r.addon else Addon.at
+	if by then
+		return by.shot, by.behind
+	end
 	local function is(...: string): boolean
 		for _, w in ipairs({ ... }) do
 			if string.find(name, w, 1, true) then
@@ -1158,6 +1202,7 @@ local function on_open()
 	-- The camera waits for the first picture of the menu (see tick).
 	ui.drawn, ui.undrawn, ui.draw_error = false, 0, ""
 	log((if Outfit.on then "outfits open for " else "open for ") .. (kv.lead or "?"))
+	Addon.opened()
 end
 
 -- RaceMenu became the wardrobe menu, or the other way round, without closing. The camera, the light, the animation and
@@ -1170,7 +1215,8 @@ local function on_switch()
 	ui.tab = tonumber(kv.tab or "") or 0
 	ui.focus, ui.scroll, ui.shot, ui.want_list = "", 0, nil, ""
 	ui.sel = {}
-	Outfit.asked, Fav.place = "", ""
+	Outfit.asked, Fav.place, Addon.at = "", "", nil
+	Addon.build()
 	fresh_buttons()
 	if scene.on then
 		scene.placed = true -- it stays where it is
@@ -1202,6 +1248,7 @@ local function on_close()
 	pad.on = false
 	stop_scene(false)
 	log("closed")
+	Addon.tell("closed", { lead = Addon.lead, saved = Addon.saved })
 end
 
 -- Something failed: everything goes back to the game, and the log says why.
@@ -1240,7 +1287,7 @@ vise.events.on("racemenu.state", function(payload: any)
 		return
 	end
 	local was = Outfit.on
-	read_state(text)
+	Addon.read_state(text)
 	if ui.open and kv.open == "1" and Outfit.on ~= was then
 		on_switch()
 	end
@@ -1540,6 +1587,495 @@ end
 
 local function nothing() end
 
+-- Other mods ------------------------------------------------------------------
+-- They speak with VISE events: docs/API.md, and scripts/lib/racemenu.luau for scripts that would rather call functions.
+-- An event can come while the menu is in the middle of something, so its words are only kept, and shown from the next
+-- tick on. Nothing here may raise an error: VISE drops a listener that did.
+
+local KINDS: { [string]: string } = { slider = "n", switch = "t", list = "o", button = "a", bar = "b", text = "i" }
+
+function Addon.tell(what: string, payload: { [string]: any })
+	local ok, err = pcall(vise.events.emit, "racemenu." .. what, payload)
+	if not ok then
+		log(what .. " was not sent: " .. string.sub(tostring(err), 1, 120))
+	end
+end
+
+function Addon.ready(to: any?)
+	Addon.tell("ready", { api = Addon.API, engine = kv.engine or "", open = ui.open, to = to })
+end
+
+-- Text of another mod: one line, not endless.
+function Addon.line(v: any, most: number): string
+	if type(v) ~= "string" and type(v) ~= "number" then
+		return ""
+	end
+	return string.sub((string.gsub(tostring(v), "[%c]+", " ")), 1, most)
+end
+
+function Addon.is_name(v: any): boolean
+	return type(v) == "string" and #v <= 64 and string.match(v, "^[%w_%-%.]+$") ~= nil
+end
+
+function Addon.number(v: any): number?
+	return if type(v) == "number" and v == v and math.abs(v) < 1e9 then v else nil
+end
+
+function Addon.still(r: Row): boolean
+	return r.kind == "b" or r.kind == "i"
+end
+
+-- What the mod gave, as this row can have it. nil: it cannot.
+function Addon.fit(a: any, v: any): any
+	if a.kind == "t" then
+		return if type(v) == "boolean" then v elseif type(v) == "number" then v ~= 0 else nil
+	elseif a.kind == "i" then
+		return Addon.line(v, 200)
+	elseif a.kind == "o" then
+		local n = if type(v) == "string" then table.find(a.options, v) else Addon.number(v)
+		return if n then math.clamp(math.floor(n), 1, math.max(1, #a.options)) else nil
+	elseif a.kind == "n" or a.kind == "b" then
+		local n = Addon.number(v)
+		if n == nil then
+			return nil
+		elseif a.step and a.kind == "n" then
+			n = a.min + math.floor((n - a.min) / a.step + 0.5) * a.step
+		end
+		return clamp(n, a.min, a.max)
+	end
+	return nil
+end
+
+function Addon.shown(a: any): string
+	if a.text then
+		return a.text
+	elseif a.kind == "t" then
+		return if a.value then "On" else "Off"
+	elseif a.kind == "o" then
+		return a.options[a.value] or ""
+	elseif a.kind == "i" then
+		return a.value
+	elseif a.kind == "n" or a.kind == "b" then
+		if a.percent then
+			return string.format("%.0f%%", a.value * 100)
+		end
+		return string.format("%." .. a.decimals .. "f", a.value) .. a.unit
+	end
+	return ""
+end
+
+function Addon.options(v: any): { string }
+	local list = if type(v) == "string" then string.split(v, "\n") else v
+	local out = {}
+	if type(list) == "table" then
+		for _, name in ipairs(list :: any) do
+			if #out < 3000 then
+				table.insert(out, Addon.line(name, 80))
+			end
+		end
+	end
+	return out
+end
+
+-- A row as the mod described it, or why it is none.
+function Addon.row(page: any, p: any): (any, string?)
+	if type(p) ~= "table" or not Addon.is_name(p.id) then
+		return nil, "it needs an id of letters, digits, _ - and ."
+	end
+	local kind = KINDS[p.kind]
+	if kind == nil then
+		return nil, p.id .. ": its kind is slider, switch, list, button, bar or text"
+	end
+	local a: any = {
+		id = "@" .. page.mod .. "/" .. p.id, row = p.id, mod = page.mod, page = page, kind = kind, what = p.kind,
+		name = Addon.line(p.name or p.id, 60), group = Addon.line(p.group, 40), hint = Addon.line(p.hint, 200),
+		words = string.lower(Addon.line(p.words, 200)), ends = nil,
+		shot = if SHOTS[p.shot] then p.shot else page.shot, behind = if type(p.behind) == "boolean" then p.behind else page.behind,
+		min = Addon.number(p.min) or 0, max = Addon.number(p.max) or 1, step = nil, options = Addon.options(p.options),
+		percent = p.percent == true, unit = Addon.line(p.unit, 12), text = nil, off = p.off == true, ask = p.ask == true,
+		confirm = p.confirm == true, decimals = 2,
+	}
+	if (kind == "n" or kind == "b") and a.max <= a.min then
+		return nil, p.id .. ": max must be more than min"
+	end
+	local step = Addon.number(p.step)
+	if step and step > 0 then
+		a.step = step
+	end
+	a.decimals = math.clamp(math.floor(Addon.number(p.decimals) or (if step and step % 1 == 0 and a.min % 1 == 0 then 0 else 2)), 0, 5)
+	if type(p.low) == "string" and type(p.high) == "string" then
+		a.ends = string.gsub(Addon.line(p.low, 20), "|", "/") .. "|" .. string.gsub(Addon.line(p.high, 20), "|", "/")
+	end
+	a.base = Addon.fit(a, p.base)
+	a.value = Addon.fit(a, p.value)
+	if a.value == nil then
+		a.value = if a.base ~= nil then a.base elseif kind == "t" then false elseif kind == "o" then 1 elseif kind == "i" then "" else a.min
+	end
+	if p.text ~= nil then
+		a.text = Addon.line(p.text, 40)
+	end
+	local before = Addon.rows[a.id]
+	a.was = if ui.open and before and before.kind == kind and before.was ~= before.value then before.was else a.value
+	return a, nil
+end
+
+function Addon.forget(page: any)
+	for _, a in ipairs(page.rows) do
+		if Addon.rows[a.id] == a then
+			Addon.rows[a.id] = nil
+		end
+	end
+	page.rows = {}
+end
+
+-- racemenu.page: a page, or more rows for it.
+function Addon.on_page(p: any)
+	if type(p) ~= "table" or not Addon.is_name(p.mod) or not Addon.is_name(p.page) then
+		log("a page was refused: it needs mod and page, of letters, digits, _ - and .")
+		return
+	end
+	local key = p.mod .. "/" .. p.page
+	local page = Addon.pages[key]
+	if p.more == true then
+		if page == nil then
+			log("page " .. key .. ": more rows, but there is no such page")
+			return
+		end
+	else
+		local rows_before = if page then page.rows else {}
+		page = page or {}
+		page.rows = {}
+		page.key, page.mod, page.id = key, p.mod, p.page
+		page.title = Addon.line(p.title or p.page, 24)
+		page.icon = Addon.line(p.icon, 120)
+		page.order = Addon.number(p.order) or 100
+		page.lead = if p.lead == "Lucia" or p.lead == "Jason" then p.lead else ""
+		page.into = string.lower(Addon.line(p.into, 24))
+		page.note = Addon.line(p.note, 200)
+		page.shot = if SHOTS[p.shot] then p.shot else "body"
+		page.behind = p.behind == true
+		page.from = Addon.line(p.from, 64) -- the running copy of the script, where the library sent it
+		page.old = {} -- a row that is on the page again stays what it was when the menu opened
+		for _, a in ipairs(rows_before) do
+			page.old[a.id] = a
+		end
+		Addon.pages[key] = page
+	end
+	for i, one in ipairs(if type(p.rows) == "table" then p.rows else {}) do
+		local a, why = Addon.row(page, one)
+		if a and Addon.rows[a.id] and Addon.rows[a.id] ~= page.old[a.id] then
+			a, why = nil, a.row .. ": the mod has a row of that id already"
+		elseif a and #page.rows >= 300 then
+			a, why = nil, a.row .. ": 300 rows are the most"
+		end
+		if a then
+			Addon.rows[a.id] = a
+			page.old[a.id] = nil
+			table.insert(page.rows, a)
+		else
+			log(string.format("page %s, row %d was refused. %s", key, i, why or ""))
+		end
+	end
+	Addon.news = true
+end
+
+-- Rows that a page had before it was sent again, and that did not come back.
+function Addon.sweep()
+	for _, page in pairs(Addon.pages) do
+		for id, a: any in pairs(page.old) do
+			if Addon.rows[id] == a then
+				Addon.rows[id] = nil
+			end
+		end
+		page.old = {}
+	end
+end
+
+-- racemenu.set: the mod itself changes a row. It is told nothing about it.
+function Addon.on_set(p: any)
+	local a = if type(p) == "table" then Addon.rows["@" .. tostring(p.mod) .. "/" .. tostring(p.row)] else nil
+	if a == nil then
+		log("set: there is no row " .. (if type(p) == "table" then Addon.line(p.mod, 64) .. "/" .. Addon.line(p.row, 64) else "?"))
+		return
+	end
+	if p.min ~= nil or p.max ~= nil then
+		local lo, hi = Addon.number(p.min) or a.min, Addon.number(p.max) or a.max
+		if hi > lo then
+			a.min, a.max = lo, hi
+		end
+	end
+	if p.options ~= nil then
+		local more = Addon.options(p.options)
+		a.options = if p.more == true then table.move(more, 1, #more, #a.options + 1, a.options) else more
+	end
+	if p.name ~= nil then
+		a.name = Addon.line(p.name, 60)
+	end
+	if p.hint ~= nil then
+		a.hint = Addon.line(p.hint, 200)
+	end
+	if type(p.off) == "boolean" then
+		a.off = p.off
+	end
+	if p.value ~= nil then
+		local v = Addon.fit(a, p.value)
+		if v ~= nil then
+			if a.was == a.value then -- the player has not changed it, so there is nothing to go back to
+				a.was = v
+			end
+			a.value, a.text = v, nil
+		end
+	end
+	if p.text ~= nil then
+		a.text = if p.text == "" then nil else Addon.line(p.text, 40)
+	end
+	Addon.news = true
+end
+
+-- racemenu.remove: a page, or everything of a mod.
+function Addon.on_remove(p: any)
+	if type(p) ~= "table" then
+		return
+	end
+	for key, page in pairs(table.clone(Addon.pages)) do
+		if page.mod == p.mod and (p.page == nil or page.id == p.page) and (p.from == nil or page.from == p.from) then
+			Addon.forget(page)
+			Addon.pages[key] = nil
+		end
+	end
+	Addon.news = true
+end
+
+-- The rows of the page that is up: the engine's, those that other mods put into it, or a page of another mod.
+function Addon.merge(): { Row }
+	local core, find = Addon.core, string.lower(kv.find or "")
+	local pages: { any } = {}
+	if not Outfit.on then
+		for _, page in pairs(Addon.pages) do
+			if page.lead == "" or page.lead == kv.lead then
+				table.insert(pages, page)
+			end
+		end
+	end
+	table.sort(pages, function(a: any, b: any): boolean
+		return if a.order ~= b.order then a.order < b.order else a.key < b.key
+	end)
+	tabs, Addon.tabs = table.clone(core.tabs), {}
+	local all: { Row } = if Addon.at and find == "" then {} else table.clone(core.rows)
+	local up = tonumber(kv.tab or "") or 0
+	local function put(page: any, tab: number, heading: string)
+		for _, a in ipairs(page.rows) do
+			local r: Row = {
+				id = a.id, tab = tab, heading = if a.group ~= "" then a.group else heading, name = a.name, value = Addon.shown(a),
+				kind = a.kind, flags = "", at = 0, min = a.min, max = a.max, base = 0, was = 0, ends = a.ends, addon = a,
+			}
+			if type(a.value) == "number" then
+				r.at, r.was = a.value, if type(a.was) == "number" then a.was else a.value
+				r.base = if a.base ~= nil then a.base else a.min
+			end
+			local changed = a.was ~= a.value and not Addon.still(r) and r.kind ~= "a"
+			r.flags = (if changed then "c" else "") .. (if a.off then "x" else "") .. (if a.ask then "g" else "") .. (if a.confirm then "q" else "")
+			local fits = true
+			if find ~= "" then
+				local words = string.lower(page.title .. " " .. r.heading .. " " .. r.name .. " ") .. a.words
+				for w in string.gmatch(find, "%S+") do
+					fits = fits and string.find(words, w, 1, true) ~= nil
+				end
+			end
+			if fits then
+				table.insert(all, r)
+			end
+		end
+	end
+	local still_there = false
+	for _, page in ipairs(pages) do
+		local into = 0
+		for i, name in ipairs(core.tabs) do
+			if page.into ~= "" and string.lower(name) == page.into then
+				into = i
+			end
+		end
+		if into > 0 then
+			if find ~= "" or (Addon.at == nil and up == into - 1) then
+				put(page, into - 1, page.title)
+			end
+		else
+			table.insert(tabs, page.title)
+			table.insert(Addon.tabs, page)
+			if Addon.at and page.key == Addon.at.key then
+				Addon.at = page -- another table where its script was loaded again
+				still_there = true
+				ui.tab = #tabs - 1
+			end
+			if find ~= "" or page == Addon.at then
+				put(page, #tabs - 1, page.title)
+			end
+		end
+	end
+	if Addon.at and not still_there then -- the mod took it away
+		Addon.at, ui.tab = nil, up
+		all = table.clone(core.rows)
+	end
+	local last, next_one = Addon.last(Addon.undo, core.undo), Addon.last(Addon.redo, core.redo)
+	kv.undo = if last and last.a then last.a.name else core.undo
+	kv.redo = if next_one and next_one.a then next_one.a.name else core.redo
+	return all
+end
+
+-- What undo or redo would take next. The engine keeps its own list and says only what is on top of it.
+function Addon.last(list: { any }, of_core: string): any
+	while #list > 0 and list[#list].a == nil and of_core == "" do
+		table.remove(list)
+	end
+	return list[#list]
+end
+
+-- Remembers a change. Those of one row shortly after another, or from one list, are one step.
+function Addon.did(id: string, a: any, old: any, group: any)
+	local now, last = vise.time.clock(), Addon.undo[#Addon.undo]
+	Addon.redo = {}
+	if last and last.id == id and ((group ~= nil and last.group == group) or (group == nil and last.group == nil and now - last.time < 1.2)) then
+		last.time = now
+		if a then
+			last.new = a.value
+			if last.new == last.old then
+				table.remove(Addon.undo)
+			end
+		end
+		return
+	end
+	table.insert(Addon.undo, { id = id, a = a, old = old, new = if a then a.value else nil, time = now, group = group })
+	if #Addon.undo > 200 then
+		table.remove(Addon.undo, 1)
+	end
+end
+
+-- The player, or undo, changes a row, and its mod is told.
+function Addon.put(a: any, v: any, how: string, group: any?): boolean
+	local to = Addon.fit(a, v)
+	if to == nil or to == a.value then
+		return false
+	end
+	local old = a.value
+	a.value, a.text = to, nil
+	if how == "change" or how == "reset" then
+		Addon.did(a.id, a, old, group)
+	end
+	Addon.news = true
+	Addon.tell("changed", { mod = a.mod, page = a.page.id, row = a.row, kind = a.what, value = to, old = old,
+		option = if a.kind == "o" then a.options[to] else nil, how = how, lead = kv.lead or "" })
+	return true
+end
+
+function Addon.open_list(a: any)
+	if #a.options == 0 then
+		say("There is nothing in this list.")
+		return
+	end
+	local p = new_picker(a.id, a.name)
+	for i, name in ipairs(a.options) do
+		p.numbers[i], p.names[i], p.marks[i] = i, name, ""
+	end
+	p.sel, p.on, p.start = a.value, a.value, a.value
+	p.put = function(n)
+		Addon.put(a, n, "change", p)
+	end
+	search_in(p, "")
+	ui.want_list = ""
+	ui.pick = p
+	fresh_buttons()
+end
+
+-- Every command of the menu comes by here. false: it was for another mod, and the engine is not told.
+function Addon.take(line: string): boolean
+	local f = string.split(line, "\t")
+	local verb, id = f[1], f[2] or ""
+	if string.sub(id, 1, 1) ~= "@" then
+		if verb == "step" or verb == "set" or verb == "pick" or verb == "reset" or (verb == "act" and id ~= "a19") then
+			Addon.did(id, nil, nil, nil)
+		elseif verb == "undo" or verb == "redo" then
+			local from, to = Addon.undo, Addon.redo
+			local core = Addon.core.undo
+			if verb == "redo" then
+				from, to, core = to, from, Addon.core.redo
+			end
+			local e = Addon.last(from, core)
+			if e then
+				table.insert(to, table.remove(from))
+			end
+			if e and e.a then
+				-- The mod may have sent its page again since.
+				local a = Addon.rows[e.id]
+				if a and Addon.put(a, if verb == "undo" then e.old else e.new, verb) then
+					say((if verb == "undo" then "Undone: " else "Done again: ") .. a.name)
+				end
+				Addon.news = true
+				return false
+			end
+		elseif verb == "close" then
+			Addon.saved = id ~= "discard"
+			if not Addon.saved then
+				for _, a in pairs(Addon.rows) do
+					if a.kind ~= "a" and a.kind ~= "b" and a.kind ~= "i" then
+						Addon.put(a, a.was, "discard")
+					end
+				end
+			end
+		end
+		return true
+	end
+	local a = Addon.rows[id]
+	if a == nil or verb == "focus" or a.off then
+		return false
+	elseif verb == "step" then
+		local dir, size = tonumber(f[3] or "") or 1, tonumber(f[4] or "") or 1
+		if a.kind == "t" then
+			Addon.put(a, not a.value, "change")
+		elseif a.kind == "o" and #a.options > 0 then
+			Addon.put(a, (a.value - 1 + dir) % #a.options + 1, "change")
+		elseif a.kind == "n" then
+			local one = (a.max - a.min) * (if size == 0 then 0.01 elseif size == 2 then 0.1 else 0.04)
+			if a.step then
+				one = a.step * (if size == 2 then 5 else 1)
+			end
+			Addon.put(a, a.value + dir * one, "change")
+		end
+	elseif verb == "set" then
+		Addon.put(a, tonumber(f[3] or ""), "change")
+	elseif verb == "reset" and a.base ~= nil then
+		Addon.put(a, a.base, "reset")
+	elseif verb == "list" then
+		Addon.open_list(a)
+	elseif verb == "act" then
+		Addon.tell("pressed", { mod = a.mod, page = a.page.id, row = a.row, text = f[3] or "", lead = kv.lead or "" })
+	end
+	return false
+end
+
+function Addon.opened()
+	Addon.undo, Addon.redo, Addon.at, Addon.saved, Addon.lead = {}, {}, nil, true, kv.lead or ""
+	for _, a in pairs(Addon.rows) do
+		a.was = a.value
+	end
+	Addon.build()
+	Addon.tell("opened", { lead = kv.lead or "", engine = kv.engine or "body", outfits = Outfit.on })
+end
+
+-- The tab of an engine's page, or of "mod/page".
+function Addon.find_tab(name: string): number?
+	for i, page in ipairs(Addon.tabs) do
+		if page.key == name then
+			return #Addon.core.tabs + i - 1
+		end
+	end
+	for i, title in ipairs(Addon.core.tabs) do
+		if string.lower(title) == string.lower(name) then
+			return i - 1
+		end
+	end
+	return nil
+end
+
 -- A new page: vi_body shows what is worn again.
 function Outfit.forget()
 	Outfit.at, Outfit.rest, Outfit.shown, Outfit.quiet = "", 0, "", false
@@ -1575,7 +2111,9 @@ local function go_tab(n: number)
 	Fav.place = ""
 	kv.page = ""
 	Outfit.forget()
-	send("tab\t" .. ui.tab)
+	Addon.at = Addon.tabs[ui.tab + 1 - #Addon.core.tabs]
+	send("tab\t" .. (if Addon.at then kv.tab or "0" else tostring(ui.tab))) -- it ends a search as well
+	Addon.build()
 end
 
 -- Typing for the page that is up: the controller gets a keyboard on the screen, a real keyboard writes into the field.
@@ -1617,6 +2155,11 @@ local PLACES = { { "Default", "a15" }, { "Muscular", "a16" }, { "Fat", "a17" }, 
 local function use_as(none: string)
 	local options: { Option } = {}
 	local now = string.split(kv.bodies or "", "|")
+	if kv.engine == "alone" then -- one body for each of the leads: the one worn
+		send("act\t" .. PLACES[1][2] .. "\t")
+		send("close\tsave")
+		return
+	end
 	for i, place in ipairs(PLACES) do
 		table.insert(options, { label = place[1], now = now[i], run = function()
 			send("act\t" .. place[2] .. "\t")
@@ -1860,7 +2403,10 @@ local function leave()
 		end },
 	}
 	if body or unused then
-		table.insert(options, { label = if body then "Save and use as..." else "Use as...", run = function()
+		local alone = kv.engine == "alone"
+		local label = if alone then (if body then "Save and wear this body" else "Wear this body")
+			elseif body then "Save and use as..." else "Use as..."
+		table.insert(options, { label = label, run = function()
 			use_as(if body then "Only save it" else "Only close")
 		end })
 	end
@@ -1885,7 +2431,8 @@ local function leave()
 	table.insert(options, { label = "Go on editing", run = nothing })
 	local about = "Undo everything puts back what was there when the menu opened, or at your last save."
 	if unused then
-		about = string.format("%s is not one of %s's bodies yet. Use it as one to see it in the game.", kv.body or "", kv.lead or "")
+		about = if kv.engine == "alone" then string.format("%s is not the body %s wears.", kv.body or "", kv.lead or "")
+			else string.format("%s is not one of %s's bodies yet. Use it as one to see it in the game.", kv.body or "", kv.lead or "")
 	end
 	ask("Done?", about, options, if unused then 2 else 1)
 end
@@ -1899,6 +2446,8 @@ end
 local function press_row(r: Row)
 	if r.kind == "m" then
 		Outfit.pick_move()
+	elseif Addon.still(r) or (r.addon and has(r, "x")) then
+		return
 	elseif r.kind == "l" then
 		set_light(ui.light + 1)
 	elseif r.kind == "f" then
@@ -1969,7 +2518,7 @@ local function list_page(dt: number)
 		go_tab(ui.tab + 1)
 		return
 	end
-	if r and r.kind ~= "a" and r.kind ~= "f" and not (Outfit.on and (r.kind == "o" or r.kind == "p")) and not has(r, "x") then
+	if r and r.kind ~= "a" and r.kind ~= "f" and not Addon.still(r) and not (Outfit.on and (r.kind == "o" or r.kind == "p")) and not has(r, "x") then
 		for _, side in ipairs({ "left", "right" }) do
 			local t = held[side] or 0
 			if pressed(side, if r.kind == "n" then 0.06 else 0.26, dt) then
@@ -2002,7 +2551,7 @@ local function list_page(dt: number)
 		Outfit.set_move(1)
 	elseif hits.reset and r and r.kind == "l" then
 		set_light(1)
-	elseif hits.reset and r and r.kind ~= "a" and r.kind ~= "f" and r.kind ~= "p" and not (Outfit.on and string.find(r.id, "^b%x")) then
+	elseif hits.reset and r and r.kind ~= "a" and r.kind ~= "f" and r.kind ~= "p" and not Addon.still(r) and not (Outfit.on and string.find(r.id, "^b%x")) then
 		send("reset\t" .. r.id)
 		Outfit.took()
 	elseif hits.undo then
@@ -2599,7 +3148,7 @@ local app = {
 -- The first question to vi_body; the menu opens when it answers.
 local function ask_open(from: string)
 	local why = why_not()
-	log(string.format("open pressed (%s): %s", from, why or "asking the body mod"))
+	log(string.format("open pressed (%s): %s", from, why or "asking the engine"))
 	if why == nil then
 		ui.asked = vise.time.clock()
 		send("open")
@@ -2675,6 +3224,62 @@ end
 
 local said_hello = false
 
+vise.events.on("racemenu.hello", function(payload: any)
+	if said_hello then
+		Addon.ready(if type(payload) == "table" and type(payload.from) == "string" then payload.from else nil)
+	end
+end)
+for name, run in pairs({ page = Addon.on_page, set = Addon.on_set, remove = Addon.on_remove }) do
+	vise.events.on("racemenu." .. name, function(payload: any)
+		local ok, err = pcall(run :: any, payload)
+		if not ok then
+			log(name .. " failed: " .. string.sub(tostring(err), 1, 180))
+		end
+	end)
+end
+vise.events.on("racemenu.say", function(payload: any)
+	say(if type(payload) == "table" then Addon.line(payload.text, 300) else "")
+end)
+vise.events.on("racemenu.open", function(payload: any)
+	local p = if type(payload) == "table" then payload else {}
+	Addon.ask = { open = true, page = Addon.line(p.page, 130), from = Addon.line(p.mod, 64), time = vise.time.clock() }
+end)
+vise.events.on("racemenu.close", function(payload: any)
+	Addon.ask = { open = false, line = if type(payload) == "table" and payload.save == false then "close\tdiscard" else "close\tsave", time = 0 }
+end)
+
+function Addon.tick()
+	Addon.sweep()
+	if Addon.news and ui.open then
+		Addon.build()
+	end
+	local ask = Addon.ask
+	if ask == nil then
+		return
+	elseif not ask.open then
+		Addon.ask = nil
+		if ui.open then
+			send(ask.line)
+		end
+	elseif ui.open then
+		Addon.ask = nil
+		if ask.page ~= "" and not Outfit.on and ui.make == nil then
+			local n = Addon.find_tab(ask.page)
+			if n then
+				ui.pick, ui.dialog = nil, nil
+				go_tab(n)
+			else
+				log("open: there is no page " .. ask.page)
+			end
+		end
+	elseif not ask.asked and ui.asked == 0 then
+		ask.asked = true
+		ask_open("mod " .. ask.from)
+	elseif vise.time.clock() - ask.time > 4 then
+		Addon.ask = nil
+	end
+end
+
 local function tick(dt: number)
 	if not vise.native.available() then
 		return
@@ -2684,7 +3289,9 @@ local function tick(dt: number)
 		said_hello = true
 		ui.light = clamp(tonumber(vise.storage.get("racemenu.light")) or 1, 1, #LIGHTS)
 		send("hello")
+		Addon.ready()
 	end
+	Addon.tick()
 	if scene.old_cam ~= nil and now > scene.old_until then
 		drop_old_cam()
 	end
@@ -2702,7 +3309,7 @@ local function tick(dt: number)
 		phone_tick(dt, now)
 		if ui.asked > 0 and now - ui.asked > 3 then
 			ui.asked = 0
-			say("The body mod does not answer. Are racemenu.asi and vi_body.asi in plugins?")
+			say("RaceMenu gets no answer. Are racemenu.asi and racemenu_core.asi (or vi_body.asi) in plugins?")
 			log("no answer to open")
 		end
 		return
@@ -3077,7 +3684,15 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 	local ink, soft = if hot then DARK else Ward.text, if hot then DARK else GREY
 	local mark = if has(r, "c") then (if hot then Ward.amber else GOLD) else ink
 	local tx, ty = x + 30, y + ROW_H / 2 - 13.5
-	if r.kind == "n" then
+	if r.kind == "b" then
+		text(tx, ty, fit(r.name, 24, 254), 24, ink, a)
+		rect(x + 292, y + ROW_H / 2 - 4, 196, 8, ink, 0.2 * a, 4)
+		local part = if r.max > r.min then clamp((r.at - r.min) / (r.max - r.min), 0, 1) else 0
+		if part > 0 then
+			rect(x + 292, y + ROW_H / 2 - 4, math.max(8, 196 * part), 8, if hot then Ward.amber else GOLD, 0.95 * a, 4)
+		end
+		text(x + w - 18, ty + 1, r.value, 22, soft, a, 0, 2)
+	elseif r.kind == "n" then
 		text(tx, ty, fit(r.name, 24, 254), 24, ink, a)
 		-- What the ends are is written below the line, where the name does not say it.
 		local ends = string.split(r.ends or "", "|")
@@ -3098,7 +3713,7 @@ local function draw_row(r: Row, x: number, y: number, w: number, hot: boolean)
 		text(x + w - 18, ty + 1, r.value, 22, mark, a, 0, 2)
 	else
 		-- The name and the value share the line; the shorter one leaves its room to the other.
-		local plain = r.kind == "a" or r.kind == "f" or r.kind == "p" or (Outfit.on and r.kind == "o")
+		local plain = r.kind == "a" or r.kind == "i" or r.kind == "f" or r.kind == "p" or (Outfit.on and r.kind == "o")
 		local all = w - 48 - (if plain then 24 else 54)
 		local value = if r.kind == "m" then MOVES[ui.move][1] elseif r.kind == "l" then LIGHT_NAMES[ui.light] else r.value
 		value = fit(value, 22, math.max(if plain then 210 else 250, all - wide(r.name, 24)))
@@ -3212,15 +3827,22 @@ end
 
 local function note(): string
 	local tab = tabs[ui.tab + 1] or ""
-	if (kv.find or "") ~= "" then
+	local r = chosen()
+	if r and r.addon and r.addon.hint ~= "" then
+		return r.addon.hint
+	elseif (kv.find or "") ~= "" then
 		return ""
+	elseif Addon.at then
+		return Addon.at.note
 	end
 	if tab == "Body" and kv.body_off == "1" then
 		return "Jason's body is switched off in the mod's settings, so these do nothing now."
 	end
 	if tab == "Body" or tab == "Workout" or tab == "Presets" then
 		local places = kv.places or ""
-		if places == "" then
+		if kv.engine == "alone" then
+			return if places == "" then "This preset is not worn yet. Choose Wear This Body in Presets." else ""
+		elseif places == "" then
 			return "This preset is not in use yet. Use it as one of the four bodies in Presets."
 		elseif places ~= "Default" then
 			return "You edit your " .. places .. " body. " .. (if kv.workout == "1"
@@ -3231,9 +3853,9 @@ local function note(): string
 		end
 	end
 	for _, r in ipairs(rows) do
-		if has(r, "x") then
+		if has(r, "x") and r.addon == nil then
 			return if kv.skin == "off"
-				then "The grey sliders do not work with this version of Vodka."
+				then "The grey sliders do not work with this version of the runtime."
 				else "The grey sliders only work on the character's own head, not on a swapped one."
 		end
 	end
@@ -3306,26 +3928,31 @@ local function panel_head(title: string)
 	-- A click on the name leads to the wardrobe menu.
 	local w = wide("RACEMENU", 19, 1)
 	local x = PX + PW - 22 - w
-	local over = ui.pick == nil and ui.mouse and not covered() and mouse.x >= x - 10 and mouse.x < x + w + 10
+	local leads = ui.pick == nil and kv.engine ~= "alone" -- the wardrobe menu is the body mod's
+	local over = leads and ui.mouse and not covered() and mouse.x >= x - 10 and mouse.x < x + w + 10
 		and mouse.y >= 66 and mouse.y < 108
 	text(PX + PW - 22, 78, "RACEMENU", 19, if over then WHITE else GREY, 1, 1, 2)
-	if ui.pick == nil then
+	if leads then
 		zone(x - 10, 66, w + 20, 42, function()
 			send("wardrobe")
 		end)
 	end
 	-- Categories
-	local n = #tabs
+	local n = math.min(#tabs, 17) -- more do not fit: then those around the one that is up
+	local skip = clamp(ui.tab - 8, 0, #tabs - n)
 	local step = (PW - 88) / math.max(1, n)
-	for i, name in ipairs(tabs) do
+	for i = skip + 1, skip + n do
+		local name = tabs[i]
 		local on = i - 1 == ui.tab and (kv.find or "") == ""
 		local s = 26
-		local cx = PX + 44 + step * (i - 0.5)
+		local cx = PX + 44 + step * (i - skip - 0.5)
 		local over = ui.pick == nil and not on and ui.mouse and not covered() and math.abs(mouse.x - cx) < step / 2
 			and mouse.y >= 112 and mouse.y < 164
 		Ward.lean(cx - step / 2 - 1, 120, step - 1, 36, if on then WHITE else Ward.tab, if on then 1 elseif over then 1 else 0.8)
 		local ink, shine = if on then DARK else WHITE, if on or over then 1 else 0.62
-		local ok = g.draw_image("racemenu/" .. string.lower(name) .. ".png", (cx - s / 2) * U, (138 - s / 2) * U, s * U, s * U,
+		local page = Addon.tabs[i - #Addon.core.tabs]
+		local icon = if page then page.icon else "racemenu/" .. string.lower(name) .. ".png"
+		local ok = icon ~= "" and g.draw_image(icon, (cx - s / 2) * U, (138 - s / 2) * U, s * U, s * U,
 			ink[1], ink[2], ink[3], shine)
 		if ok == false then
 			text(cx, 138 - s / 2, string.sub(name, 1, 2), 20, ink, shine, 2, 1)
@@ -3423,6 +4050,8 @@ local function draw_list()
 		elseif r.kind == "n" then
 			table.insert(list, { "LR", "Change" })
 			table.insert(list, { "LB", "Fine" })
+		elseif Addon.still(r) then
+			-- it is only read
 		elseif r.kind == "f" then
 			table.insert(list, { "A", if has(r, "e") then "Save here" else "Wear" })
 		elseif r.kind == "t" and string.sub(r.id, 1, 1) == "w" then
@@ -3437,7 +4066,7 @@ local function draw_list()
 			elseif r.kind == "o" and r.value ~= "" and not string.find(r.id, "^b%x") then
 				table.insert(list, { "X", "Take off" })
 			end
-		elseif r.kind ~= "a" then
+		elseif r.kind ~= "a" and not Addon.still(r) and (r.addon == nil or r.addon.base ~= nil) then
 			table.insert(list, { "X", "Reset" })
 		end
 	end
