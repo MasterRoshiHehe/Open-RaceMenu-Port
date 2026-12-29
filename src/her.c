@@ -59,6 +59,7 @@ static struct {
     uint32_t scenario;
     uint32_t dict, clip, held;      /* held: the dictionary that was asked for */
     int step;                       /* of the clip */
+    int hold;                       /* a clip that walks: 0 not known, 1 she is held in place, 2 she goes, and starts again */
     char name[200];
     ent_t ped;                      /* who moves */
     ent_t copy;                     /* of the player, at a wardrobe; {0, 0} with `shop` until there is one */
@@ -235,6 +236,19 @@ static int in_clip(void)
     return go(&k, N_IN_CLIP) && k.c.return_count && k.c.returns[0] & 0xFF;
 }
 
+/* The clip once more, from where she stood. Putting her back ends a clip in the game, so it always starts again after it. */
+static void clip_again(int hold, ULONGLONG now)
+{
+    if (hold != h.hold) say("%s: %s", h.name, hold == 1 ? "it walks, she is held in place" : "it does not go in place, she walks and starts again");
+    h.hold = hold;
+    clear_tasks(h.ped);
+    put(h.ped, h.at);
+    turn(h.ped, h.heading);
+    on_off(N_FREEZE, h.ped, hold == 1);
+    h.step = LOADING;
+    h.since = now;
+}
+
 static void clipping(ULONGLONG now)
 {
     ULONGLONG t = now - h.since;
@@ -253,9 +267,11 @@ static void clipping(ULONGLONG now)
         if (in_clip()) {
             h.step = GOES;
             h.since = now;
-            say("%s goes (clip %08X of %08X)", h.name, h.clip, h.dict);
+            if (h.hold < 2 || !h.told) say("%s goes (clip %08X of %08X)", h.name, h.clip, h.dict);
+            h.told = h.hold == 2;
             tried("plays");
-        } else if (t > 1500) {
+        } else if (t > 1500 && h.hold == 1) clip_again(2, now);
+        else if (t > 1500) {
             h.step = FAILED;
             say("%s: the clip did not start", h.name);
             tried("no start");
@@ -266,7 +282,13 @@ static void clipping(ULONGLONG now)
             h.since = now;
             if (!in_clip()) play_clip();
         }
-    } else if (h.step == GOES && apart(where(h.ped), h.at) > 0.4f) put(h.ped, h.at); /* some take a step */
+    } else if (h.step == GOES) {    /* some take a step, or walk: the clip itself moves her */
+        if (apart(where(h.ped), h.at) > (h.hold == 2 ? 8 : 0.4f)) clip_again(h.hold < 2 ? h.hold + 1 : 2, now);
+        else if (t > 1000) {
+            h.since = now;
+            if (!in_clip()) clip_again(h.hold == 1 ? 2 : h.hold, now);
+        }
+    }
 }
 
 static void stop_move(int freeze)
@@ -311,7 +333,7 @@ void her_move(const char *what)
         turn(p, h.heading);
         let_go();
     }
-    h.told = h.tries = 0;
+    h.told = h.tries = h.hold = 0;
     h.scenario = scenario;
     h.dict = dict;
     h.clip = clip;
