@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.20.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
+-- RaceMenu for Leonida 0.20.1: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
 -- pages and rows of their own: docs/API.md.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
@@ -1947,7 +1947,7 @@ function Addon.merge(): { Row }
 	local sub = Addon.sub()
 	if sub then
 		for _, page in ipairs(pages) do
-			local tab = if page.key == sub.key and page.under ~= "" then Addon.find_tab(Addon.root(page).key) else nil
+			local tab = if page.key == sub.key and page.under ~= "" then Addon.tab_of(page) else nil
 			if tab then
 				Addon.at, ui.tab, still_there = page, tab, true
 				if find == "" then
@@ -1977,6 +1977,12 @@ function Addon.root(page: any): any
 		page = Addon.pages[page.under] or page
 	end
 	return page
+end
+
+-- The tab that a page is on or below: its own, or the engine's page that its rows are on.
+function Addon.tab_of(page: any): number?
+	local root = Addon.root(page)
+	return if root.into ~= "" then Addon.find_tab(root.into) or Addon.find_tab(root.key) else Addon.find_tab(root.key)
 end
 
 -- What undo or redo would take next. The engine keeps its own list and says only what is on top of it.
@@ -2182,7 +2188,7 @@ end
 -- To a page of another mod, also one below others.
 function Addon.go(key: string)
 	local page = Addon.pages[key]
-	local tab = if page then Addon.find_tab(Addon.root(page).key) else nil
+	local tab = if page then Addon.tab_of(page) else nil
 	if tab then
 		ui.pick, ui.dialog = nil, nil
 		go_tab(tab, if page.under ~= "" then page else nil)

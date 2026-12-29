@@ -41,7 +41,7 @@ unchanged: then your page simply never shows. The order in which scripts load do
 | `mod`, `page` | names in letters, digits, `_`, `-` and `.`, at most 64. `mod` must be yours alone |
 | `title` | what the tab is called |
 | `icon` | a white PNG with transparent ground, about 64 x 64, from the `scripts` folder: `"my_mod/icon.png"`. Without one: the first two letters |
-| `into` | puts the rows on one of the menu's own pages instead of a new tab: `"Presets"`, `"Character"`, `"Body"`, `"Skin"`, `"Head"`, `"Face"`, `"Eyes"`, `"Mouth"`, `"Hair"`, `"Makeup"`, `"Piercings"`, `"Tattoos"`. The title is their heading |
+| `into` | puts the rows on one of the menu's own pages instead of a new tab: `"Presets"`, `"Character"`, `"Body"`, `"Skin"`, `"Head"`, `"Face"`, `"Eyes"`, `"Mouth"`, `"Hair"`, `"Makeup"`, `"Piercings"`, `"Tattoos"`; with a body mod also `"Workout"`. The title is their heading. Where the menu has no such page, it gets a tab of its own |
 | `under` | another page of yours, or its `"mod/page"`: this page is no tab, see [Pages below pages](#pages-below-pages) |
 | `lead` | `"Lucia"` or `"Jason"`: only for that one |
 | `order` | where the tab stands, 100 if you leave it out; smaller comes first |
@@ -101,7 +101,8 @@ wavy:show()
 ```
 
 Back goes one page up, to the row it came from. There can be more than one level. Search finds the rows of all of them, and `wavy:open()`
-opens the menu there. Every page needs its own `show()`.
+opens the menu there. Every page needs its own `show()`. The page on top can also stand on one of the menu's own pages
+with `into` (0.20.1).
 
 ## Hair lists
 
