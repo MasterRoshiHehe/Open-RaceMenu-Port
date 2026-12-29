@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.19.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
+-- RaceMenu for Leonida 0.20.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
 -- pages and rows of their own: docs/API.md.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
@@ -82,6 +82,8 @@ local Addon = {
 	ask = nil :: any, -- another mod wants the menu open, or shut
 	saved = true, -- how the menu was closed
 	lead = "", -- whom it was open for
+	want = nil :: any, -- a list of hairstyles that the engine was asked for
+	showing = false, -- the engine shows a hairstyle that is only looked at
 	take = nil :: any,
 }
 
@@ -388,6 +390,7 @@ type Picker = { id: string, name: string, numbers: { number }, names: { string }
 	quiet: boolean, -- the line was chosen by a search, not by the player: it is not put on yet
 	-- The groups of the wardrobe: a line can be a group (`in_group`: the one it is in), and the page shows what is in `way`.
 	tree: boolean, outfits: boolean, groups: { [number]: string }, in_group: { string }, way: string, trail: { string },
+	hair: any, -- a list of hairstyles of another mod, see Addon.hairs
 	unfit: { [number]: boolean } } -- found not to fit while the pictures were made
 type Pic = { file: string, col: number, row: number, cols: number, rows: number }
 -- Pictures being made: vi_body puts on one line after the other, racemenu.asi takes the picture.
@@ -460,7 +463,8 @@ function Fav.flip(list: string, name: string, label: string)
 end
 
 local function sel_key(): string
-	return if (kv.find or "") ~= "" then "find" elseif Outfit.on and (kv.page or "") ~= "" then "page" else tostring(ui.tab)
+	return if (kv.find or "") ~= "" then "find" elseif Outfit.on and (kv.page or "") ~= "" then "page"
+		elseif Addon.sub() then Addon.at.key else tostring(ui.tab)
 end
 
 -- The chosen row and its place among `rows`.
@@ -1366,11 +1370,14 @@ local function search_in(p: Picker, text: string)
 		starred[name] = true
 	end
 	local rest = {}
+	local more = p.hair and p.numbers[1] == Addon.MORE
 	local words = string.split(string.lower(text), " ")
 	-- Without a search the page has the groups and the pieces of the group it is in.
 	local by_group = p.tree and text == "" and p.only == 0
 	for i, name in ipairs(p.names) do
-		if p.tree and (by_group or p.groups[i]) then
+		if more and i == 1 then
+			continue
+		elseif p.tree and (by_group or p.groups[i]) then
 			if by_group and p.in_group[i] == p.way then
 				table.insert(if p.groups[i] == nil and starred[select(2, Fav.of(p, i))] then p.show else rest, i)
 			end
@@ -1389,6 +1396,9 @@ local function search_in(p: Picker, text: string)
 		end
 	end
 	table.move(rest, 1, #rest, #p.show + 1, p.show)
+	if more and text == "" and p.only == 0 then
+		table.insert(p.show, 1, 1)
+	end
 	if #p.show > 0 and table.find(p.show, p.sel) == nil then
 		p.sel = p.show[1]
 	end
@@ -1470,6 +1480,10 @@ end
 vise.events.on("racemenu.list", function(payload: any)
 	local text = whole("list", payload)
 	if text == nil or text == "" or not ui.open then
+		return
+	end
+	if Addon.want then
+		Addon.hair_list(text)
 		return
 	end
 	local id, current, key, kinds = string.match(text, "^([^\t\n]+)\t(%d+)\t?([^\t\n]*)\t?([^\n]*)")
@@ -1592,7 +1606,7 @@ local function nothing() end
 -- An event can come while the menu is in the middle of something, so its words are only kept, and shown from the next
 -- tick on. Nothing here may raise an error: VISE drops a listener that did.
 
-local KINDS: { [string]: string } = { slider = "n", switch = "t", list = "o", button = "a", bar = "b", text = "i" }
+local KINDS: { [string]: string } = { slider = "n", switch = "t", list = "o", button = "a", bar = "b", text = "i", link = "a", hair = "a" }
 
 function Addon.tell(what: string, payload: { [string]: any })
 	local ok, err = pcall(vise.events.emit, "racemenu." .. what, payload)
@@ -1649,6 +1663,8 @@ end
 function Addon.shown(a: any): string
 	if a.text then
 		return a.text
+	elseif a.what == "hair" then
+		return if #a.options == 1 then "1 style" else #a.options .. " styles"
 	elseif a.kind == "t" then
 		return if a.value then "On" else "Off"
 	elseif a.kind == "o" then
@@ -1684,7 +1700,7 @@ function Addon.row(page: any, p: any): (any, string?)
 	end
 	local kind = KINDS[p.kind]
 	if kind == nil then
-		return nil, p.id .. ": its kind is slider, switch, list, button, bar or text"
+		return nil, p.id .. ": its kind is slider, switch, list, button, bar, text, link or hair"
 	end
 	local a: any = {
 		id = "@" .. page.mod .. "/" .. p.id, row = p.id, mod = page.mod, page = page, kind = kind, what = p.kind,
@@ -1697,6 +1713,12 @@ function Addon.row(page: any, p: any): (any, string?)
 	}
 	if (kind == "n" or kind == "b") and a.max <= a.min then
 		return nil, p.id .. ": max must be more than min"
+	end
+	if p.kind == "link" then
+		a.to = Addon.line(p.to, 130)
+	elseif p.kind == "hair" then
+		a.add, a.options = Addon.line(p.add or "Add more", 40), Addon.styles(a.options)
+		a.shot = if SHOTS[p.shot] then p.shot else "face"
 	end
 	local step = Addon.number(p.step)
 	if step and step > 0 then
@@ -1751,6 +1773,7 @@ function Addon.on_page(p: any)
 		page.order = Addon.number(p.order) or 100
 		page.lead = if p.lead == "Lucia" or p.lead == "Jason" then p.lead else ""
 		page.into = string.lower(Addon.line(p.into, 24))
+		page.under = if p.under ~= key then Addon.line(p.under, 130) else ""
 		page.note = Addon.line(p.note, 200)
 		page.shot = if SHOTS[p.shot] then p.shot else "body"
 		page.behind = p.behind == true
@@ -1806,6 +1829,9 @@ function Addon.on_set(p: any)
 	end
 	if p.options ~= nil then
 		local more = Addon.options(p.options)
+		if a.what == "hair" then
+			more = Addon.styles(more)
+		end
 		a.options = if p.more == true then table.move(more, 1, #more, #a.options + 1, a.options) else more
 	end
 	if p.name ~= nil then
@@ -1889,6 +1915,12 @@ function Addon.merge(): { Row }
 	end
 	local still_there = false
 	for _, page in ipairs(pages) do
+		if page.under ~= "" then
+			if find ~= "" then
+				put(page, ui.tab, page.title)
+			end
+			continue
+		end
 		local into = 0
 		for i, name in ipairs(core.tabs) do
 			if page.into ~= "" and string.lower(name) == page.into then
@@ -1912,6 +1944,18 @@ function Addon.merge(): { Row }
 			end
 		end
 	end
+	local sub = Addon.sub()
+	if sub then
+		for _, page in ipairs(pages) do
+			local tab = if page.key == sub.key and page.under ~= "" then Addon.find_tab(Addon.root(page).key) else nil
+			if tab then
+				Addon.at, ui.tab, still_there = page, tab, true
+				if find == "" then
+					put(page, tab, page.title)
+				end
+			end
+		end
+	end
 	if Addon.at and not still_there then -- the mod took it away
 		Addon.at, ui.tab = nil, up
 		all = table.clone(core.rows)
@@ -1920,6 +1964,19 @@ function Addon.merge(): { Row }
 	kv.undo = if last and last.a then last.a.name else core.undo
 	kv.redo = if next_one and next_one.a then next_one.a.name else core.redo
 	return all
+end
+
+-- The page that is up, where it is one below another.
+function Addon.sub(): any
+	return if Addon.at and Addon.at.under ~= "" and not Outfit.on then Addon.at else nil
+end
+
+-- The page with the tab, for one that is below others.
+function Addon.root(page: any): any
+	for _ = 1, 8 do
+		page = Addon.pages[page.under] or page
+	end
+	return page
 end
 
 -- What undo or redo would take next. The engine keeps its own list and says only what is on top of it.
@@ -2044,8 +2101,12 @@ function Addon.take(line: string): boolean
 		Addon.put(a, tonumber(f[3] or ""), "change")
 	elseif verb == "reset" and a.base ~= nil then
 		Addon.put(a, a.base, "reset")
-	elseif verb == "list" then
+	elseif verb == "list" and a.kind == "o" then
 		Addon.open_list(a)
+	elseif verb == "act" and a.what == "link" then
+		Addon.go(a.to)
+	elseif verb == "act" and a.what == "hair" then
+		Addon.hairs(id, false, false)
 	elseif verb == "act" then
 		Addon.tell("pressed", { mod = a.mod, page = a.page.id, row = a.row, text = f[3] or "", lead = kv.lead or "" })
 	end
@@ -2054,6 +2115,7 @@ end
 
 function Addon.opened()
 	Addon.undo, Addon.redo, Addon.at, Addon.saved, Addon.lead = {}, {}, nil, true, kv.lead or ""
+	Addon.want, Addon.showing = nil, false
 	for _, a in pairs(Addon.rows) do
 		a.was = a.value
 	end
@@ -2099,7 +2161,8 @@ function Outfit.took()
 	Outfit.quiet, Outfit.shown = true, ""
 end
 
-local function go_tab(n: number)
+-- `sub`: one of the pages below that tab.
+local function go_tab(n: number, sub: any?)
 	if #tabs == 0 then
 		return
 	end
@@ -2111,9 +2174,125 @@ local function go_tab(n: number)
 	Fav.place = ""
 	kv.page = ""
 	Outfit.forget()
-	Addon.at = Addon.tabs[ui.tab + 1 - #Addon.core.tabs]
+	Addon.at = sub or Addon.tabs[ui.tab + 1 - #Addon.core.tabs]
 	send("tab\t" .. (if Addon.at then kv.tab or "0" else tostring(ui.tab))) -- it ends a search as well
 	Addon.build()
+end
+
+-- To a page of another mod, also one below others.
+function Addon.go(key: string)
+	local page = Addon.pages[key]
+	local tab = if page then Addon.find_tab(Addon.root(page).key) else nil
+	if tab then
+		ui.pick, ui.dialog = nil, nil
+		go_tab(tab, if page.under ~= "" then page else nil)
+	else
+		log("open: there is no page " .. key)
+	end
+end
+
+-- The hairstyles that a mod keeps in a list of its own ----------------------
+-- The engine's list of hairstyles is the source of all of it: names, pictures, favourites, and what a style puts on.
+-- `Add more` opens the whole list, where a press marks a style or takes the mark off. The engine only shows what the
+-- player rests on, and puts the old hair back.
+Addon.MORE = -1 -- the number of the line "Add more"
+
+-- "ITEM" or "ITEM:VARIANT", in hex.
+function Addon.styles(list: { string }): { string }
+	local out = {}
+	for _, s in ipairs(list) do
+		s = string.upper(s)
+		if string.match(s, "^%x%x%x%x%x%x%x%x$") or string.match(s, "^%x%x%x%x%x%x%x%x:%x%x%x%x%x%x%x%x$") then
+			table.insert(out, s)
+		end
+	end
+	return out
+end
+
+function Addon.hairs(id: string, adding: boolean, back: boolean)
+	Addon.want = { id = id, adding = adding, back = back, time = vise.time.clock() }
+	send("list\thair\tpieces")
+end
+
+function Addon.hair_list(text: string)
+	local want = Addon.want
+	Addon.want = nil
+	local a = Addon.rows[want.id]
+	local id, key = string.match(text, "^([^\t\n]+)\t%d+\t?([^\t\n]*)")
+	if a == nil or id == nil or not ui.open then
+		return
+	end
+	local p = new_picker(id, if want.adding then a.add else a.name)
+	local h = { id = want.id, adding = want.adding, keys = {} :: { string }, pieces = {} :: { string }, has = {} :: { [string]: boolean }, shown = 0 }
+	p.key, p.hair, p.on = key or "", h, 0
+	local function line(number: number, name: string, mark: string, style: string, pieces: string)
+		table.insert(p.numbers, number)
+		table.insert(p.names, name)
+		table.insert(p.marks, mark)
+		table.insert(p.kind, 0)
+		table.insert(h.keys, style)
+		table.insert(h.pieces, pieces)
+	end
+	if not want.adding then
+		line(Addon.MORE, a.add, "", "", "")
+	end
+	local own: { [string]: boolean } = {}
+	for _, style in ipairs(a.options) do
+		own[style] = true
+	end
+	local twice: { [string]: number } = {}
+	local known = false
+	for _, one in ipairs(string.split(text, "\n")) do
+		local f = string.split(one, "\t")
+		if #f == 6 then
+			known = true
+			local times = (twice[f[2]] or 0) + 1 -- as in racemenu.list: the pictures are the same
+			twice[f[2]] = times
+			local style = f[5]
+			h.has[style] = own[style] or own[string.sub(style, 1, 8)] or false
+			if string.sub(style, 1, 8) ~= "00000000" and (want.adding or h.has[style]) then
+				line(tonumber(f[1]) or 0, f[2], if times > 1 then f[2] .. " #" .. times else f[2], style, f[6])
+			end
+		end
+	end
+	if not known then
+		say("This list needs a newer version of the body mod.")
+		return
+	end
+	p.sel = if not want.adding and not want.back and #p.names > 1 then 2 else 1
+	p.start = p.sel
+	search_in(p, "")
+	if #p.show == 0 then
+		return
+	end
+	p.asked = vise.time.clock() + 0.12
+	pics_send("index\t" .. p.key)
+	ui.want_list = ""
+	ui.pick = p
+	fresh_buttons()
+end
+
+-- Into the mod's list, or out of it.
+function Addon.hair_flip(p: Picker, i: number)
+	local h = p.hair
+	local a, style = Addon.rows[h.id], h.keys[i]
+	if a == nil then
+		return
+	end
+	local on = not h.has[style]
+	h.has[style] = on
+	if on then
+		table.insert(a.options, style)
+	else
+		for n = #a.options, 1, -1 do
+			if a.options[n] == style or a.options[n] == string.sub(style, 1, 8) then
+				table.remove(a.options, n)
+			end
+		end
+	end
+	Addon.news = true
+	Addon.tell("changed", { mod = a.mod, page = a.page.id, row = a.row, kind = "hair", value = on, how = "change", lead = kv.lead or "",
+		style = style, option = p.names[i], pieces = h.pieces[i] })
 end
 
 -- Typing for the page that is up: the controller gets a keyboard on the screen, a real keyboard writes into the field.
@@ -2565,8 +2744,12 @@ local function list_page(dt: number)
 	elseif hits.save then
 		go_tab(0)
 	elseif hits.back then
+		local sub = Addon.sub()
 		if (kv.find or "") ~= "" or (kv.page or "") ~= "" then
-			go_tab(ui.tab)
+			go_tab(ui.tab, sub)
+		elseif sub then
+			local up = Addon.pages[sub.under]
+			go_tab(ui.tab, if up and up.under ~= "" then up else nil)
 		else
 			leave()
 		end
@@ -2596,7 +2779,7 @@ local function make_pictures(p: Picker, list: { number })
 	end
 	local shot = shot_for(r)
 	local high = HIGH[shot] or 900
-	if shot == "face" and string.find(string.lower(r.name), "hair", 1, true) then
+	if shot == "face" and (p.hair or string.find(string.lower(r.name), "hair", 1, true)) then
 		high = 780
 	end
 	local slow = string.find(p.key, "%.Char") ~= nil or string.find(p.key, "Preset", 1, true) ~= nil
@@ -2655,6 +2838,9 @@ local function make_end(m: Make, why: string)
 	ui.make = nil
 	send("tried")
 	pics_send("end")
+	if ui.pick and ui.pick.hair then
+		ui.pick.hair.shown = 0
+	end
 	log(string.format("pictures: %d made, %d missed, %d do not fit, %.0f s%s", m.made, m.missed, m.unfit, vise.time.clock() - m.began, if why ~= "" then ", " .. why else ""))
 	if m.step ~= "stop" then
 		say(why .. (if why ~= "" then " " else "") .. string.format("%d %s made%s%s.", m.made, if m.made == 1 then "picture" else "pictures",
@@ -2754,6 +2940,45 @@ local function has_grid(p: Picker): boolean
 	return p.have > 0
 end
 
+function Addon.hair_page(p: Picker)
+	local h, i = p.hair, p.sel
+	local some = #p.show > 0
+	local more = p.numbers[i] == Addon.MORE
+	if hits.bare then
+		h.shown, Addon.showing = 0, false -- the engine has put the old hair back first
+	end
+	if hits.accept and some and more then
+		Addon.hairs(h.id, true, false)
+	elseif hits.accept and some then
+		Addon.hair_flip(p, i)
+	elseif hits.back and p.find ~= "" then
+		search_in(p, "")
+	elseif hits.back and h.adding then
+		Addon.hairs(h.id, false, true)
+	elseif hits.back then
+		ui.pick = nil
+		fresh_buttons()
+	elseif hits.find then
+		find()
+	elseif (hits.star or (hits.undo and ui.pad)) and some and not more then
+		Fav.flip_line(p, i)
+	elseif hits.redo and Fav.next_kind(p) ~= p.only then
+		p.only = Fav.next_kind(p)
+		search_in(p, p.find)
+	elseif hits.reset and h.adding then
+		ask_pictures(p)
+	elseif p.rest > 0.3 and some and not p.quiet and h.shown ~= i then
+		h.shown = i
+		if not more then
+			Addon.showing = true
+			send("show\t" .. p.id .. "\t" .. p.numbers[i])
+		elseif Addon.showing then
+			Addon.showing = false
+			send("tried")
+		end
+	end
+end
+
 local function pick_page(p: Picker, dt: number)
 	if Outfit.on and Outfit.turn ~= 0 then
 		if not p.tree and p.on ~= p.start then
@@ -2791,6 +3016,10 @@ local function pick_page(p: Picker, dt: number)
 	end
 	p.rest = if p.sel ~= before then 0 else p.rest + dt
 	p.quiet = p.quiet and p.sel == before
+	if p.hair then
+		Addon.hair_page(p)
+		return
+	end
 	local function put(i: number)
 		if p.on ~= i then
 			p.on = i
@@ -3253,6 +3482,14 @@ function Addon.tick()
 	if Addon.news and ui.open then
 		Addon.build()
 	end
+	if Addon.showing and ui.open and (ui.pick == nil or ui.pick.hair == nil) then
+		Addon.showing = false
+		send("tried") -- the list was left, whichever way
+	end
+	if Addon.want and vise.time.clock() - Addon.want.time > 1.5 then
+		Addon.want = nil
+		say("This list needs a newer version of the body mod.")
+	end
 	local ask = Addon.ask
 	if ask == nil then
 		return
@@ -3269,7 +3506,7 @@ function Addon.tick()
 				ui.pick, ui.dialog = nil, nil
 				go_tab(n)
 			else
-				log("open: there is no page " .. ask.page)
+				Addon.go(ask.page)
 			end
 		end
 	elseif not ask.asked and ui.asked == 0 then
@@ -3988,7 +4225,7 @@ end
 
 local function draw_list()
 	local find_text = kv.find or ""
-	panel_head(if find_text ~= "" then "Search" else tabs[ui.tab + 1] or "")
+	panel_head(if find_text ~= "" then "Search" elseif Addon.sub() then Addon.at.title else tabs[ui.tab + 1] or "")
 	find_field(if ui.keys and ui.keys.live and ui.pick == nil then ui.keys.text else find_text, "Search everything")
 	local r = chosen()
 	for _, it in ipairs(items) do
@@ -4104,7 +4341,7 @@ local function draw_list()
 	table.insert(list, { "RS", "Camera" })
 	table.insert(list, { "R3", "View" })
 	table.insert(list, { "L3", "Light: " .. string.lower(LIGHT_NAMES[ui.light]) })
-	table.insert(list, { "B", if find_text ~= "" then "Back" else "Done" })
+	table.insert(list, { "B", if find_text ~= "" or Addon.sub() then "Back" else "Done" })
 	hints(list)
 end
 
@@ -4179,7 +4416,7 @@ local function draw_pick(p: Picker)
 		zone(x, y, w, high, function()
 			ui.loose = true
 			p.quiet = false
-			if p.groups[i] then
+			if p.groups[i] or p.numbers[i] == Addon.MORE then
 				p.sel = i
 				mouse.asked = "accept"
 			elseif p.sel == i then
@@ -4188,7 +4425,10 @@ local function draw_pick(p: Picker)
 				p.sel, p.rest = i, 1
 			end
 		end)
-		local ink = if not hot then Ward.text elseif grid then WHITE else DARK
+		local more = p.numbers[i] == Addon.MORE
+		local out = p.hair and not more and not p.hair.adding and not p.hair.has[p.hair.keys[i]] -- taken out just now
+		local ink = if not hot then (if out then GREY else Ward.text) elseif grid then WHITE else DARK
+		local is_on = if p.tree then Outfit.worn(p.marks[i]) elseif p.hair then not more and p.hair.has[p.hair.keys[i]] else i == p.on
 		local star = Fav.has(Fav.of(p, i))
 		local function flip()
 			Fav.flip_line(p, i)
@@ -4199,6 +4439,11 @@ local function draw_pick(p: Picker)
 			rect(x + 6, y + 6, pw, ph, WHITE, 0.07)
 			if q then
 				draw_pic(q, x + 6, y + 6, pw, ph)
+				if out then
+					rect(x + 6, y + 6, pw, ph, DARK, 0.6)
+				end
+			elseif more then
+				text(x + CELL / 2, y + 52, "+", 60, WHITE, 0.9, 0, 1)
 			else
 				text(x + CELL / 2, y + 74, "No picture", 16, GREY, 0.7, 0, 1)
 			end
@@ -4206,14 +4451,16 @@ local function draw_pick(p: Picker)
 				g.draw_rect_outline((x + 5) * U, (y + 5) * U, (pw + 2) * U, (ph + 2) * U, WHITE[1], WHITE[2], WHITE[3], if hot then 1 else 0.45, 0,
 					(if hot then 3 else 2) * U)
 			end
-			if i == p.on then
+			if is_on then
 				rect(x + 12, y + 12, 12, 12, DARK, 0.8, 6)
 				rect(x + 14, y + 14, 8, 8, GOLD, 1, 4)
 			end
-			if star or hot or near then
-				rect(x + pw - 21, y + 9, 24, 24, DARK, 0.6, 12)
+			if not more then
+				if star or hot or near then
+					rect(x + pw - 21, y + 9, 24, 24, DARK, 0.6, 12)
+				end
+				Fav.draw(x + pw - 19, y + 11, star, hot or near, flip)
 			end
-			Fav.draw(x + pw - 19, y + 11, star, hot or near, flip)
 			text(x + CELL / 2, y + 10 + ph, fit(p.names[i], 17, CELL - 10, if hot then 1 else 0), 17, ink, 1, if hot then 1 else 0, 1)
 		else
 			if hot then
@@ -4225,10 +4472,10 @@ local function draw_pick(p: Picker)
 				fade(x, y + ROW_H - 1, w, 1, WHITE, 0.17, 0.02)
 			end
 			text(x + 44, y + ROW_H / 2 - 13.5, fit(p.names[i], 24, PW - 104), 24, ink, 1)
-			if p.groups[i] == nil then
+			if p.groups[i] == nil and not more then
 				Fav.draw(x + w - 38, y + ROW_H / 2 - 10.5, star, hot or near, flip, hot)
 			end
-			if (if p.tree then Outfit.worn(p.marks[i]) else i == p.on) then
+			if is_on then
 				Ward.diamond(x + 19, y + ROW_H / 2 - 6, hot)
 			end
 		end
@@ -4275,7 +4522,15 @@ local function draw_pick(p: Picker)
 		return
 	end
 	local list = { { "A", "Take it" }, { "B", if p.find ~= "" then "Show all" else "Leave it as it was" }, { "VIEW", "Search" } }
-	if Fav.pictured(p) then
+	local more = p.numbers[p.sel] == Addon.MORE
+	if p.hair then
+		local own = p.hair.has[p.hair.keys[p.sel]]
+		list = { { "B", if p.find ~= "" then "Show all" else "Back" }, { "VIEW", "Search" } }
+		if #p.show > 0 then
+			table.insert(list, 1, { "A", if more then "Select" elseif own then "Take out" elseif p.hair.adding then "Add" else "Put back" })
+		end
+	end
+	if Fav.pictured(p) and (p.hair == nil or p.hair.adding) then
 		table.insert(list, { "X", if p.have == 0 then "Make pictures" else "Pictures" })
 	end
 	if not Outfit.on then
@@ -4284,7 +4539,7 @@ local function draw_pick(p: Picker)
 	if Outfit.on then
 		table.insert(list, { "MENU", "Options" })
 	end
-	if #p.show > 0 then
+	if #p.show > 0 and not more then
 		table.insert(list, { if ui.pad then "Y" else "STAR", if Fav.has(Fav.of(p, p.sel)) then "Remove favourite" else "Favourite" })
 	end
 	if Fav.next_kind(p) ~= p.only and not Outfit.on then

@@ -2,11 +2,14 @@
 
 Your mod can put pages and rows into RaceMenu: sliders, switches, lists, buttons, bars and text. RaceMenu draws them, reads controller,
 keyboard and mouse, and does search, favourites, undo and "undo everything" for them. Your mod is told what the player changed. It works the
-same with the standalone menu and with a body mod behind it. API version **1**, RaceMenu 0.19.0 or newer.
+same with the standalone menu and with a body mod behind it. API version **1**, RaceMenu 0.19.0 or newer; pages below pages and
+hair lists need 0.20.0.
 
 - [A page in ten lines](#a-page-in-ten-lines)
 - [The library](#the-library)
 - [Rows](#rows)
+- [Pages below pages](#pages-below-pages)
+- [Hair lists](#hair-lists)
 - [Good to know](#good-to-know)
 - [Events, for native plugins or without the library](#events)
 - [Another engine behind the menu](#another-engine-behind-the-menu)
@@ -39,6 +42,7 @@ unchanged: then your page simply never shows. The order in which scripts load do
 | `title` | what the tab is called |
 | `icon` | a white PNG with transparent ground, about 64 x 64, from the `scripts` folder: `"my_mod/icon.png"`. Without one: the first two letters |
 | `into` | puts the rows on one of the menu's own pages instead of a new tab: `"Presets"`, `"Character"`, `"Body"`, `"Skin"`, `"Head"`, `"Face"`, `"Eyes"`, `"Mouth"`, `"Hair"`, `"Makeup"`, `"Piercings"`, `"Tattoos"`. The title is their heading |
+| `under` | another page of yours, or its `"mod/page"`: this page is no tab, see [Pages below pages](#pages-below-pages) |
 | `lead` | `"Lucia"` or `"Jason"`: only for that one |
 | `order` | where the tab stands, 100 if you leave it out; smaller comes first |
 | `note` | a line below the rows |
@@ -47,6 +51,8 @@ unchanged: then your page simply never shows. The order in which scripts load do
 | Call | |
 |---|---|
 | `page:slider` / `switch` / `list` / `button` / `bar` / `text` `(id, about, callback)` | adds a row, gives the row |
+| `page:link(id, { name, to, text })` | a row that opens another page |
+| `page:hair(id, about, callback)` | a list of hairstyles, see [Hair lists](#hair-lists) |
 | `page:group("Heading")` | the heading of the rows after it |
 | `page:show()` | puts the page into the menu. Again after you added or cleared rows |
 | `page:clear()` | takes all rows away |
@@ -84,6 +90,37 @@ Every row has an `id`, which must be the only one of that name in your mod, and:
 | `shot`, `behind` | all | what the camera shows on this row: `face`, `eyes`, `mouth`, `upper`, `chest`, `hips`, `legs`, `body`, `hands`, `feet`; from behind |
 | `words` | all | more words that search finds it by |
 
+## Pages below pages
+
+```luau
+local top = RaceMenu.page({ mod = "my_mod", page = "main", title = "My Mod" })
+local wavy = RaceMenu.page({ mod = "my_mod", page = "wavy", title = "Wavy", under = top })
+top:link("to_wavy", { name = "Wavy", to = wavy, text = "14 styles" })
+top:show()
+wavy:show()
+```
+
+Back goes one page up, to the row it came from. There can be more than one level. Search finds the rows of all of them, and `wavy:open()`
+opens the menu there. Every page needs its own `show()`.
+
+## Hair lists
+
+```luau
+local short = wavy:hair("short", { name = "Short", only = { "1A2B3C4D:5E6F7A8B" }, add = "Add more" }, function(style, on)
+	-- on: it was put into the list, otherwise taken out
+	save(style.key, on)
+end)
+short:update({ only = { ... } }) -- sets the list yourself; your callback is not called
+```
+
+The row opens the styles in `only`, from the menu's own list of hairstyles: with its names, pictures and favourites. Resting on one shows it on
+the character; when the list closes, the engine puts back what was worn, also what your mod had put on. The first line, `add`, opens the
+whole list, where a press puts a style in or takes it out, as many as the player likes. In the short list a press takes one out.
+
+`only` holds `"ITEM:VARIANT"` or `"ITEM"`, in hex; at most 3000. `style` has `key` (that text), `name`, `item`, `variant` and `pieces`: every piece it puts on, each
+with `item`, `variant` and `slot`, the hair and the flowers or bands that belong to it. The row counts its styles unless you give a `text`. These
+choices are kept at once: undo, and "undo everything", leave them alone. With an older engine behind the menu the row says that it needs a newer one.
+
 ## Good to know
 
 - **RaceMenu keeps nothing for you.** Save your values yourself, for example in `vise.storage`, and give them back as `value`.
@@ -106,7 +143,7 @@ To the menu:
 | Event | Payload |
 |---|---|
 | `racemenu.hello` | `from`: any text of yours. The menu answers with `racemenu.ready` |
-| `racemenu.page` | the page's fields and `rows`, a list of rows with `id`, `kind` (`slider`, `switch`, `list`, `button`, `bar`, `text`) and the fields above. `options` can be a list, or one text with a line for each. With `more = true` the rows are added to the page; without it they replace it |
+| `racemenu.page` | the page's fields and `rows`, a list of rows with `id`, `kind` (`slider`, `switch`, `list`, `button`, `bar`, `text`, `link`, `hair`) and the fields above; for `hair` the styles are in `options`, not `only`. `options` can be a list, or one text with a line for each. With `more = true` the rows are added to the page; without it they replace it |
 | `racemenu.set` | `mod`, `row`, and any of `value`, `text`, `name`, `hint`, `off`, `min`, `max`, `options` (with `more = true`: added) |
 | `racemenu.remove` | `mod`, and `page` for only that one |
 | `racemenu.open` | `page`: `"Hair"` or `"my_mod/main"`; `mod` for the log |
@@ -118,7 +155,7 @@ From the menu:
 | Event | Payload |
 |---|---|
 | `racemenu.ready` | `api`, `engine`, `open`, `to`: what `from` was. Comes without `to` when RaceMenu starts or is loaded again. Send your pages then |
-| `racemenu.changed` | `mod`, `page`, `row`, `kind`, `value`, `old`, `option`, `how`, `lead` |
+| `racemenu.changed` | `mod`, `page`, `row`, `kind`, `value`, `old`, `option`, `how`, `lead`. For `hair`: `value` is true for put in, `style` its key, `option` its name, `pieces` as `ITEM:VARIANT:SLOT`, parted by commas |
 | `racemenu.pressed` | `mod`, `page`, `row`, `text`, `lead` |
 | `racemenu.opened` | `lead`, `engine` (`"alone"`, or `"body"` with a body mod), `outfits` |
 | `racemenu.closed` | `lead`, `saved` |

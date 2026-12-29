@@ -20,6 +20,13 @@ local RaceMenu = {
 }
 
 export type Change = { how: string, old: any, option: string?, lead: string, page: string, row: string }
+export type Style = {
+	key: string, -- "ITEM:VARIANT" in hex: what `only` takes
+	name: string,
+	item: number,
+	variant: number,
+	pieces: { { item: number, variant: number, slot: number } }, -- the hair, and the flowers or bands that belong to it
+}
 export type Row = {
 	id: string,
 	value: any,
@@ -35,6 +42,8 @@ export type Page = {
 	button: (self: Page, id: string, about: { [string]: any }, pressed: ((string) -> ())?) -> Row,
 	bar: (self: Page, id: string, about: { [string]: any }) -> Row,
 	text: (self: Page, id: string, about: { [string]: any }) -> Row,
+	link: (self: Page, id: string, about: { [string]: any }) -> Row,
+	hair: (self: Page, id: string, about: { [string]: any }, changed: ((Style, boolean, any) -> ())?) -> Row,
 	row: (self: Page, id: string) -> Row?,
 	clear: (self: Page) -> (),
 	show: (self: Page) -> (),
@@ -153,6 +162,10 @@ end
 
 -- Changes what the row is like: name, hint, off, min, max, options, value.
 function RowOf.update(self: any, change: { [string]: any })
+	if change.only then
+		change = table.clone(change)
+		change.options, change.only = table.clone(change.only), nil
+	end
 	for k, v in pairs(change) do
 		if k == "value" then
 			self.value = v
@@ -189,6 +202,12 @@ local function add(page: any, kind: string, id: string, about: { [string]: any }
 	end
 	local value = own.value
 	own.value, own.id, own.kind = nil, nil, nil
+	if type(own.to) == "table" then
+		own.to = own.to.key
+	end
+	if kind == "hair" then
+		own.options, own.only = table.clone(own.only or {}), nil
+	end
 	if value == nil then
 		value = if own.base ~= nil then own.base elseif kind == "switch" then false elseif kind == "list" then 1
 			elseif kind == "text" then "" else own.min or 0
@@ -202,7 +221,7 @@ local function add(page: any, kind: string, id: string, about: { [string]: any }
 	return row
 end
 
-for _, kind in ipairs({ "slider", "switch", "list", "button", "bar", "text" }) do
+for _, kind in ipairs({ "slider", "switch", "list", "button", "bar", "text", "link", "hair" }) do
 	(PageOf :: any)[kind] = function(self: any, id: string, about: { [string]: any }?, f: any)
 		return add(self, kind, id, about, f)
 	end
@@ -251,7 +270,7 @@ function PageOf.open(self: any)
 	emit("open", { mod = self.about.mod, page = self.key })
 end
 
--- about: mod, page, title; and if you like icon, order, lead, into, note, shot, behind.
+-- about: mod, page, title; and if you like icon, order, lead, into, under, note, shot, behind.
 function RaceMenu.page(about: { [string]: any }): Page
 	for _, k in ipairs({ "mod", "page" }) do
 		assert(type(about[k]) == "string" and string.match(about[k], "^[%w_%-%.]+$") and #about[k] <= 64,
@@ -262,6 +281,9 @@ function RaceMenu.page(about: { [string]: any }): Page
 		own[k] = v
 	end
 	own.rows, own.more = nil, nil
+	if type(own.under) == "table" then
+		own.under = own.under.key
+	end
 	return setmetatable({ about = own, key = about.mod .. "/" .. about.page, rows = {}, shown = false, heading = nil }, PageOf) :: any
 end
 
@@ -302,9 +324,36 @@ vise.events.on("racemenu.ready", function(p: any)
 	end
 end)
 
+local function hex(s: string?): number
+	return tonumber(s or "", 16) or 0
+end
+
+-- A style was put into a list of hairstyles, or taken out.
+local function hair_changed(row: any, p: any)
+	local key = tostring(p.style)
+	local list = row.about.options
+	if p.value then
+		table.insert(list, key)
+	else
+		for i = #list, 1, -1 do
+			local one = string.upper(tostring(list[i]))
+			if one == key or one == string.sub(key, 1, 8) then
+				table.remove(list, i)
+			end
+		end
+	end
+	local style: any = { key = key, name = p.option, item = hex(string.sub(key, 1, 8)), variant = hex(string.sub(key, 10)), pieces = {} }
+	for item, variant, slot in string.gmatch(p.pieces or "", "(%x+):(%x+):(%x+)") do
+		table.insert(style.pieces, { item = hex(item), variant = hex(variant), slot = hex(slot) })
+	end
+	run(row.page.key .. ", " .. row.id, row.run, style, p.value, p)
+end
+
 vise.events.on("racemenu.changed", function(p: any)
 	local row = if type(p) == "table" then rows[tostring(p.mod) .. "/" .. tostring(p.row)] else nil
-	if row then
+	if row and row.kind == "hair" then
+		hair_changed(row, p)
+	elseif row then
 		row.value, row.about.text = p.value, nil
 		run(row.page.key .. ", " .. row.id, row.run, p.value, p)
 	end
