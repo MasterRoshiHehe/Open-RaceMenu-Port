@@ -86,6 +86,16 @@ x86_64-w64-mingw32-gcc -shared -O2 -s -o racemenu.asi src/*.c third_party/minhoo
 
 The part inside the body plugin is `race_menu.rs` and `outfit_menu.rs` in Immersive Bodies.
 
+## Settings for mods by others
+
+The version is the one it is played with. Others may work too. Close the game before you change an `.ini`.
+
+| Mod | What happens | Settings |
+|---|---|---|
+| [VISE](https://github.com/letilav0/VISE) (1.2.1) | It draws the menu. | In `vise.ini`: `enable_overlay=true` |
+| [Leonida Outfitters](https://github.com/SirReborn/leonida-outfitters) (2.3.3, version Immersive) | Its clothes show in the outfit menu like the game's own. Pieces you have not bought show with **Show all clothing**, under Options. | In `WardrobeStudio.ini`: `wear_anything=0`. To put one piece over another, use **Add as layer** in our menu. Also `no_filler=0`, because Immersive Bodies does that itself |
+| [Modmee Character Editor](https://github.com/Modmee/modmee-character-editor) | It changes the same faces and bodies. | **Take it out** |
+
 ## Works together with
 
 - **[Immersive Bodies](https://github.com/MasterRoshiHehe/Immersive-Bodies)**: The sliders, presets and outfits of the menu are the ones of Immersive Bodies. Open RaceMenu Port needs it for now.
