@@ -10,6 +10,7 @@ typedef struct { int buttons; double lx, ly, rx, ry; } pad_t; /* up and right ar
 
 extern volatile LONG g_shut;         /* the menu takes all input */
 extern volatile LONG g_pad_shut;     /* the controller too: only once the menu has read it itself */
+extern volatile LONG g_sticks_free;  /* but its two sticks are for whoever has the camera */
 extern volatile LONG g_key_shut[256]; /* still held since the menu closed: hidden until it is let go */
 
 int gate_install(char *report, int room); /* once; what is not there is left out. Returns how many functions are hooked */

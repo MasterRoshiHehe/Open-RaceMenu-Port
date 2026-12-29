@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.22.4: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
+-- RaceMenu for Leonida 0.22.5: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
 -- pages and rows of their own: docs/API.md.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
@@ -60,6 +60,7 @@ local BLOCK: { number } = {
 	0x4D8FB4C1, 0xFDA83190, 0xA987235F, 0xD2047988, -- move, look
 	0xD82E0BD2, 0x4A903C11, -- pause menu
 }
+local LOOK: { [number]: boolean } = { [0xA987235F] = true, [0xD2047988] = true } -- those of them that turn the game's camera
 
 local function call(name: string, sig: string, ...: any): (boolean, any, any, any)
 	return pcall(vise.native.call :: any, name, sig, ...)
@@ -453,6 +454,7 @@ local ui = {
 	mouse = false, -- the pointer is shown: the mouse was used last
 	loose = false, -- the list was moved with the wheel or its bar and does not follow the chosen row
 	grab = 0.0, -- where on its handle the scroll bar was taken
+	free = false, -- the sticks are for the camera behind the menu, which is not this menu's
 	drawn = false, -- the open menu has been on the screen
 	undrawn = 0.0, -- seconds since it was last drawn
 	draw_error = "", -- why the last drawing failed
@@ -655,7 +657,7 @@ local function is_down(name: string, b: Bind, letters: boolean): (boolean, boole
 			return true, true
 		end
 	end
-	if name == "up" or name == "down" or name == "left" or name == "right" then
+	if not ui.free and (name == "up" or name == "down" or name == "left" or name == "right") then
 		local x, y = pad_axis("LX"), pad_axis("LY")
 		local flat = math.abs(x) > math.abs(y)
 		local v = if name == "up" then y elseif name == "down" then -y elseif name == "right" then x else -x
@@ -1230,7 +1232,7 @@ local function on_open()
 	mouse.down, mouse.was, mouse.wheel, mouse.keys, mouse.new_keys = 0, 0, 0, {}, {}
 	mouse.turning, mouse.asked, mouse.real, mouse.asked_real = false, nil, false, false
 	pad.on, pad.buttons, pad.new, pad.axes = false, 0, 0, {}
-	ui.move = 1
+	ui.move, ui.free = 1, false
 	set_lead_moves(kv.lead or "")
 	Outfit.camera, Outfit.asked = false, ""
 	fresh_buttons()
@@ -1820,6 +1822,7 @@ function Addon.on_page(p: any)
 			page.into, page.lead = "", "" -- there are no pages of the menu's own, and nobody it is open for
 		end
 		page.menu = Addon.line(p.menu, 24)
+		page.sticks = if p.sticks == "camera" then p.sticks else ""
 		page.color = if type(p.color) == "string" then string.match(p.color, "^#?(%x%x%x%x%x%x)$") else nil
 		page.from = Addon.line(p.from, 64) -- the running copy of the script, where the library sent it
 		page.old = {} -- a row that is on the page again stays what it was when the menu opened
@@ -2043,7 +2046,7 @@ function Addon.outside(line: string): boolean
 		Addon.solo.find = kv.find
 		Addon.build()
 	end
-	return f[1] == "open" or f[1] == "close" or f[1] == "ping" or f[1] == "hello"
+	return f[1] == "open" or f[1] == "close" or f[1] == "ping" or f[1] == "hello" or f[1] == "sticks"
 end
 
 -- The page that is up, where it is one below another.
@@ -3813,8 +3816,15 @@ local function tick(dt: number)
 		return
 	end
 
+	local free = Addon.solo ~= nil and Addon.at ~= nil and Addon.at.sticks == "camera"
+	if free ~= ui.free then
+		ui.free = free
+		send("sticks\t" .. (if free then "1" else "0"))
+	end
 	for _, h in ipairs(BLOCK) do
-		call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+		if not (free and LOOK[h]) then
+			call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+		end
 	end
 	ui.ping += dt
 	if ui.ping >= 1 then

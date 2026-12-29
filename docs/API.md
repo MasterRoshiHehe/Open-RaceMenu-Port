@@ -49,7 +49,7 @@ unchanged: then your page simply never shows. The order in which scripts load do
 | `note` | a line below the rows |
 | `shot`, `behind` | what the camera shows, see [Rows](#rows) |
 | `color` | `"9E4A66"`: this colour while the page is up, in place of the gold and of the white of what is chosen, and a little of it in the dark behind (0.22.0) |
-| `alone`, `view`, `menu` | see [A menu of your own](#a-menu-of-your-own) |
+| `alone`, `view`, `menu`, `sticks` | see [A menu of your own](#a-menu-of-your-own) |
 
 | Call | |
 |---|---|
@@ -142,7 +142,8 @@ it is `mod`. Pages below pages, search, favourites and undo work as always.
 Such a menu only draws and reads the buttons, which are kept from the game as always. There is no camera, no light and no animation,
 the character is neither held nor protected, and it also opens in a vehicle or while a script has the character. That is `view = "game"`, the only view it has so far: say it, so that
 your menu stays as it is should others come. `lead` and `into` mean nothing here, `lead` in the events is empty, and `hair` rows do not work.
-`racemenu.opened` and `racemenu.closed` carry `mod` and `page` (the page that is up) for it, and neither for RaceMenu itself. Circle closes it at once;
+`racemenu.opened` and `racemenu.closed` carry `mod` and `page` (the page that is up) for it, and neither for RaceMenu itself. With `sticks = "camera"` on a page (0.22.5) both sticks go past the menu: the game turns its own camera with the right one, a mod that asks XInput or
+SDL for the gamepad's axes gets them, and only the D-pad moves in the menu. The character still does not walk, and buttons and triggers stay hidden. Circle closes it at once;
 close it yourself with `racemenu.close`. It also closes when the character dies or your pages are removed. Opening it while RaceMenu is up does nothing.
 
 ## Good to know

@@ -685,6 +685,7 @@ static void solo(int open)
     vise_str_view_t name = { "racemenu.state", 14 };
     vise_str_view_t out = { json, rm_payload(json, 0, 1, 1, (const unsigned char *)t, strlen(t)) };
     g_solo = open;
+    InterlockedExchange(&g_sticks_free, 0); /* each time it is asked for again */
     set_open(open);
     g_host->emit_event(g_host->ctx, name, out, VISE_EVENT_EMIT_DEFERRED);
 }
@@ -703,6 +704,7 @@ static void VISE_CALL on_cmd(void *user, vise_str_view_t name, vise_str_view_t p
     if (n == 10 && memcmp(line, "open\talone", 10) == 0 && !g_open) { solo(1); return; }
     if (g_solo) {
         if (n >= 5 && memcmp(line, "close", 5) == 0) solo(0);
+        if (n == 8 && memcmp(line, "sticks\t", 7) == 0) InterlockedExchange(&g_sticks_free, line[7] == '1');
         return;
     }
     if (!g_send) find_engine();

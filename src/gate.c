@@ -17,7 +17,7 @@
 #include <string.h>
 #include "../third_party/minhook/include/MinHook.h"
 
-volatile LONG g_shut, g_pad_shut, g_key_shut[256];
+volatile LONG g_shut, g_pad_shut, g_sticks_free, g_key_shut[256];
 static volatile DWORD g_me[2];
 
 void gate_me(int which, int on) { g_me[which] = on ? GetCurrentThreadId() : 0; }
@@ -164,7 +164,11 @@ static void *real_x[SLOTS];
 static DWORD x_answer(int i, DWORD pad, xstate_t *s)
 {
     DWORD r = ((fn_xget)real_x[i])(pad, s);
-    if (r == ERROR_SUCCESS && s && pad_hidden()) memset((char *)s + sizeof s->packet, 0, sizeof *s - sizeof s->packet);
+    if (r == ERROR_SUCCESS && s && pad_hidden()) {
+        s->buttons = 0;
+        s->lt = s->rt = 0;
+        if (!g_sticks_free) s->lx = s->ly = s->rx = s->ry = 0;
+    }
     return r;
 }
 #define X(i) static DWORD WINAPI my_x##i(DWORD pad, xstate_t *s) { return x_answer(i, pad, s); }
@@ -182,9 +186,10 @@ static SHORT (*real_joy_axis)(void *, int);
 static unsigned char (*real_joy_hat)(void *, int);
 static const sdl_bool *(*real_sdl_keys)(int *);
 static sdl_bool my_gp_button(void *p, int b) { return pad_hidden() ? 0 : real_gp_button(p, b); }
-static SHORT my_gp_axis(void *p, int a) { return pad_hidden() ? 0 : real_gp_axis(p, a); }
+static SHORT my_gp_axis(void *p, int a) { return pad_hidden() && !(g_sticks_free && a >= 0 && a <= 3) ? 0 : real_gp_axis(p, a); } /* 4 and 5: the triggers */
 static sdl_bool my_joy_button(void *p, int b) { return pad_hidden() ? 0 : real_joy_button(p, b); }
 static unsigned char my_joy_hat(void *p, int h) { return pad_hidden() ? 0 : real_joy_hat(p, h); }
+/* A plain joystick does not say which axis is a stick and which a trigger, so here and in winmm all stay hidden. */
 static SHORT my_joy_axis(void *p, int a) { return pad_hidden() ? 0 : real_joy_axis(p, a); }
 static const sdl_bool *my_sdl_keys(int *n)
 {
