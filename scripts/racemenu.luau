@@ -1,5 +1,5 @@
 --!strict
--- RaceMenu for Leonida 0.22.0: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
+-- RaceMenu for Leonida 0.22.4: a character editor in the manner of Skyrim's RaceMenu, for Lucia and Jason. Other mods add
 -- pages and rows of their own: docs/API.md.
 --
 -- Open it on foot from the phone (the RaceMenu app on the home screen) or with F12. Controller, keyboard and mouse all
@@ -415,6 +415,7 @@ type Picker = { id: string, name: string, numbers: { number }, names: { string }
 	-- The groups of the wardrobe: a line can be a group (`in_group`: the one it is in), and the page shows what is in `way`.
 	tree: boolean, outfits: boolean, groups: { [number]: string }, in_group: { string }, way: string, trail: { string },
 	hair: any, -- a list of hairstyles of another mod, see Addon.hairs
+	from: any, -- the list below this one
 	moves: { any }?, -- the animations: what each line is
 	unfit: { [number]: boolean } } -- found not to fit while the pictures were made
 type Pic = { file: string, col: number, row: number, cols: number, rows: number }
@@ -2552,6 +2553,10 @@ Outfit.HOW = { plays = "Plays", shown = "Asked for: look at the face", missing =
 
 function Outfit.pick_move(again: boolean?)
 	local p = new_picker(MOVE_ROW, "Animation")
+	local before: any = ui.pick
+	if Outfit.on and before then
+		p.from = if before.moves then before.from else before -- back to the clothes that were looked through
+	end
 	p.sel, p.on, p.start, p.put, p.moves = ui.move, ui.move, ui.move, Outfit.set_move, table.clone(MOVES)
 	local known: { [string]: number } = {}
 	for i, m in ipairs(MOVES) do
@@ -2699,7 +2704,7 @@ function Outfit.options(r: Row?, p: Picker?)
 			end })
 		end
 	end
-	if p and string.sub(p.id, 1, 1) == "b" and p.numbers[p.sel] ~= 0 and #p.show > 0 then
+	if p and string.sub(p.id, 1, 1) == "b" and p.numbers[p.sel] ~= 0 and p.names[p.sel] ~= "As Current Body Preset" and #p.show > 0 then
 		local name, line = p.names[p.sel], "act\t" .. p.id .. "\t" .. p.numbers[p.sel] .. " "
 		title = name
 		local function change(what: string)
@@ -2941,8 +2946,6 @@ local function list_page(dt: number)
 	local _, triangle = Outfit.extra(r, "Y")
 	if Addon.solo and (hits.move or hits.save) then
 		-- Not in a mod's own menu: no animation, and no page of presets.
-	elseif hits.move and Outfit.on then
-		send("redo")
 	elseif hits.move then
 		Outfit.pick_move()
 	elseif hits.star and r then
@@ -3268,11 +3271,14 @@ local function pick_page(p: Picker, dt: number)
 		end
 	end
 	local function shut()
-		ui.pick = nil
+		ui.pick = p.from
 		fresh_buttons()
 	end
 	local group = p.groups[p.sel]
-	if hits.save and Outfit.on then
+	if hits.move and Outfit.on and p.moves == nil then
+		Outfit.pick_move()
+		return
+	elseif hits.save and Outfit.on then
 		Outfit.options(nil, p)
 		return
 	elseif hits.accept and n > 0 and p.tree then
@@ -4389,21 +4395,24 @@ local function note(): string
 end
 
 -- The wardrobe's title and tabs, over the whole width: its page is still there below.
-function Outfit.head()
-	-- A click on the name leads to RaceMenu, as RaceMenu's leads here.
-	local name_w = wide("WARDROBE", 44, 2)
-	local on_name = ui.pick == nil and ui.mouse and not covered() and mouse.x >= PX and mouse.x < PX + name_w
-		and mouse.y >= 24 and mouse.y < 74
-	text(PX, 26, "WARDROBE", 44, if on_name then GOLD else WHITE, 1, 2)
-	if ui.pick == nil then
-		zone(PX, 24, name_w, 50, function()
-			send("racemenu")
+-- The same in both menus: the menu on the left, which leads to the other one, and small at the right end of the tabs who it is.
+function Outfit.names(menu: string, who: string, right: number, leads: string?)
+	local w = wide(menu, 38, 2)
+	local over = leads ~= nil and ui.mouse and not covered() and mouse.x >= PX + 12 and mouse.x < PX + 32 + w
+		and mouse.y >= 66 and mouse.y < 108
+	text(PX + 22, 64, menu, 38, if over then GOLD else WHITE, 1, 2)
+	text(right, 78, string.upper(who), 19, GREY, 1, 1, 2)
+	if leads then
+		zone(PX + 12, 66, w + 20, 42, function()
+			send(leads)
 		end)
 	end
-	text(PX + PW - 4, 45, string.upper(kv.lead or ""), 20, GREY, 1, 1, 2)
-	local y, h = 84, 36
-	local x = PX + button("LB", PX, y + 5) + 12
-	button_zone("LB", PX - 6, y - 6, x - PX, h + 12)
+end
+
+function Outfit.head()
+	local y, h = 120, 36
+	local x = PX + 10 + button("LB", PX + 10, y + 5) + 12
+	button_zone("LB", PX + 4, y - 6, x - PX - 10, h + 12)
 	for i, name in ipairs(tabs) do
 		local on = i - 1 == ui.tab and (kv.find or "") == ""
 		local s = string.upper(name)
@@ -4428,6 +4437,8 @@ function Outfit.head()
 	local from = x + 11
 	x = from + button("RB", from, y + 5)
 	button_zone("RB", from - 6, y - 6, x - from + 12, h + 12)
+	-- A click on the menu's name leads to RaceMenu, as RaceMenu's leads here.
+	Outfit.names("WARDROBE", kv.lead or "", x - 12, if ui.pick == nil then "racemenu" else nil)
 end
 
 -- Below the list: the place in it, and what is going on.
@@ -4449,19 +4460,9 @@ local function panel_head(title: string)
 	end
 	local solo = Addon.solo
 	local own = if solo and Addon.at then Addon.root(Addon.at).menu else ""
-	text(PX + 22, 64, string.upper(if solo then (if own ~= "" then own else solo.mod) else kv.lead or ""), 38, WHITE, 1, 2)
-	-- A click on the name leads to the wardrobe menu.
-	local w = wide("RACEMENU", 19, 1)
-	local x = PX + PW - 22 - w
-	local leads = ui.pick == nil and kv.engine ~= "alone" and solo == nil -- the wardrobe menu is the body mod's
-	local over = leads and ui.mouse and not covered() and mouse.x >= x - 10 and mouse.x < x + w + 10
-		and mouse.y >= 66 and mouse.y < 108
-	text(PX + PW - 22, 78, if solo then "" else "RACEMENU", 19, if over then WHITE else GREY, 1, 1, 2)
-	if leads then
-		zone(x - 10, 66, w + 20, 42, function()
-			send("wardrobe")
-		end)
-	end
+	-- The wardrobe menu is the body mod's.
+	Outfit.names(if solo then string.upper(if own ~= "" then own else solo.mod) else "RACEMENU", if solo then "" else kv.lead or "", PX + PW - 22,
+		if ui.pick == nil and kv.engine ~= "alone" and solo == nil then "wardrobe" else nil)
 	-- Categories
 	local n = math.min(#tabs, 17) -- more do not fit: then those around the one that is up
 	local skip = clamp(ui.tab - 8, 0, #tabs - n)
@@ -4611,6 +4612,9 @@ local function draw_list()
 			table.insert(list, bare_hint())
 		end
 		table.insert(list, { "MENU", "Options" })
+		if not (ui.pick and ui.pick.moves) then
+			table.insert(list, move_hint())
+		end
 		table.insert(list, { "VIEW", "Search" })
 		table.insert(list, { "RS", "Camera" })
 		table.insert(list, { "L3", "Light" })
@@ -4831,6 +4835,9 @@ local function draw_pick(p: Picker)
 			table.insert(list, bare_hint())
 		end
 		table.insert(list, { "MENU", "Options" })
+		if not (ui.pick and ui.pick.moves) then
+			table.insert(list, move_hint())
+		end
 		table.insert(list, { "VIEW", "Search" })
 		table.insert(list, { "RS", "Camera" })
 		table.insert(list, { "B", "Back" })
@@ -4855,6 +4862,9 @@ local function draw_pick(p: Picker)
 	end
 	if Outfit.on then
 		table.insert(list, { "MENU", "Options" })
+		if not (ui.pick and ui.pick.moves) then
+			table.insert(list, move_hint())
+		end
 	end
 	if #p.show > 0 and not more then
 		table.insert(list, { if ui.pad then "Y" else "STAR", if Fav.has(Fav.of(p, p.sel)) then "Remove favourite" else "Favourite" })
@@ -4972,12 +4982,12 @@ local function draw_menu()
 	zones = {}
 	clip_top, clip_end = 0, 1080
 	Ward.paint(if Addon.at and not Outfit.on then Addon.at.color else nil)
-	LIST_Y, FIND_Y = if Outfit.on then 204 else 284, if Outfit.on then 142 else 226
+	LIST_Y, FIND_Y = if Outfit.on then 240 else 284, if Outfit.on then 178 else 226
 	if Outfit.on then
 		-- Nothing of the wardrobe's own page may shine through.
-		rect(0, 0, ui.w / U, 128, Ward.navy, 1)
-		rect(0, 128, PX + PW + 32, 896, Ward.navy, 1)
-		fade(PX + PW + 32, 128, 150, 896, Ward.navy, 1, 0)
+		rect(0, 0, ui.w / U, 164, Ward.navy, 1)
+		rect(0, 164, PX + PW + 32, 860, Ward.navy, 1)
+		fade(PX + PW + 32, 164, 150, 860, Ward.navy, 1, 0)
 	else
 		fade(0, 0, PX + PW + 20, 1080, Ward.navy, 0.97, 0.9)
 	end
@@ -5017,9 +5027,10 @@ local function draw_toast(left: number)
 	for _, line in ipairs(lines) do
 		w = math.max(w, wide(line, 21))
 	end
-	rect(cx - w / 2 - 24, 150, w + 48, 22 + #lines * 28, Ward.navy, 0.94 * a)
+	local y = if ui.open and Outfit.on then 186 else 150 -- below the wardrobe's tabs
+	rect(cx - w / 2 - 24, y, w + 48, 22 + #lines * 28, Ward.navy, 0.94 * a)
 	for i, line in ipairs(lines) do
-		text(cx, 134 + i * 28, line, 21, WHITE, a, 0, 1)
+		text(cx, y - 16 + i * 28, line, 21, WHITE, a, 0, 1)
 	end
 end
 
